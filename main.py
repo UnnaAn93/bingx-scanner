@@ -908,32 +908,18 @@ async def main():
     connector = aiohttp.TCPConnector(limit=MAX_CONCURRENT_REQUESTS)
 
     async with aiohttp.ClientSession(
-        timeout=timeout, connector=connector
+        timeout=timeout,
+        connector=connector
     ) as session:
         logger.info("[BOT START] Новий сканер сплесків об'єму")
-        logger.info("[CONFIG] Тільки пари з -USDT")
-        logger.info("[CONFIG] Сплеск об'єму від ×%s", VOLUME_SPIKE_MIN)
-        logger.info("[CONFIG] Таймфрейм 1H; лише закриті свічки")
-        logger.info("[CONFIG] Свіп перевіряється лише на останній закритій свічці")
-        logger.info("[CONFIG] Екстремуми: 8–24 свічки тому")
-        logger.info("[CONFIG] Самопінг кожні %s секунд", SELF_PING_INTERVAL_SECONDS)
-        logger.info("[CONFIG] Сканування 1H за старим розкладом")
-        logger.info("[CONFIG] Перетин EMA 15M о :01, :16, :31, :46")
 
         await send_telegram(
             session,
-            "Бот BingX запущено\n"
-            "Самопінг: кожні 4 хвилини\n"
-            "Сканування 1H: за старим розкладом\n"
-            "Перетин EMA 15M: після кожної закритої 15M-свічки"
+            "Бот BingX запущено"
         )
 
-        ping_task = asyncio.create_task(
-            self_ping_loop(session),
-            name="self_ping"
-        )
+        ping_task = asyncio.create_task(self_ping_loop(session))
 
-        # Запам'ятовуємо час наступних запусків
         delay_1h, slot_minute = seconds_until_next_slot(
             (1, EMA20_SCAN_MINUTE)
         )
@@ -946,68 +932,51 @@ async def main():
             while True:
                 now = datetime.now(KYIV_TZ)
 
-                delay_1h = max(0, (next_1h - now).total_seconds())
-                delay_15m = max(0, (next_15m - now).total_seconds())
-
-                delay = min(delay_1h, delay_15m)
-
-                next_time = now + timedelta(seconds=delay)
-
-                logger.info(
-                    "[WAIT] Наступне сканування: %s",
-                    next_time.strftime("%Y-%m-%d %H:%M:%S %Z"),
-                )
-
-                await asyncio.sleep(delay)
+                await asyncio.sleep(max(
+                    0,
+                    min(
+                        (next_1h - now).total_seconds(),
+                        (next_15m - now).total_seconds()
+                    )
+                ))
 
                 now = datetime.now(KYIV_TZ)
-
                 run_1h = now >= next_1h
                 run_15m = now >= next_15m
 
-                try:
-                    if run_1h:
-                        mode = (
-                            "ema20"
-                            if slot_minute == EMA20_SCAN_MINUTE
-                            else "spike"
-                        )
+                if run_1h:
+                    current_slot = slot_minute
+                    delay_1h, slot_minute = seconds_until_next_slot(
+                        (1, EMA20_SCAN_MINUTE)
+                    )
+                    next_1h = datetime.now(KYIV_TZ) + timedelta(seconds=delay_1h)
 
+                    try:
+                        mode = "ema20" if current_slot == EMA20_SCAN_MINUTE else "spike"
                         await scan_market(session, mode=mode)
 
                         if mode == "ema20":
                             await scan_ema50_breakouts(session)
                             await scan_ema_cross(session)
 
-                        # Плануємо наступний щогодинний запуск
-                        delay_1h, slot_minute = seconds_until_next_slot(
-                            (1, EMA20_SCAN_MINUTE)
-                        )
-                        next_1h = datetime.now(KYIV_TZ) + timedelta(
-                            seconds=delay_1h
-                        )
+                    except Exception as exc:
+                        logger.exception("[1H SCAN ERROR]")
+                        await notify_error(session, "Помилка сканування 1H", exc)
 
-                    if run_15m:
+                if run_15m:
+                    delay_15m = seconds_until_next_15m_slot()
+                    next_15m = datetime.now(KYIV_TZ) + timedelta(seconds=delay_15m)
+
+                    try:
                         await scan_ema_cross_15m(session)
 
-                        # Плануємо наступний 15M-запуск
-                        delay_15m = seconds_until_next_15m_slot()
-                        next_15m = datetime.now(KYIV_TZ) + timedelta(
-                            seconds=delay_15m
-                        )
-
-                except Exception as exc:
-                    logger.exception("[SCAN FATAL ERROR]")
-                    await notify_error(
-                        session,
-                        "Критична помилка циклу сканування",
-                        exc
-                    )
+                    except Exception as exc:
+                        logger.exception("[15M SCAN ERROR]")
+                        await notify_error(session, "Помилка сканування 15M", exc)
 
         finally:
             ping_task.cancel()
             await asyncio.gather(ping_task, return_exceptions=True)
-
 
 if __name__ == "__main__":
     threading.Thread(
