@@ -247,6 +247,27 @@ async def get_closed_1h_candles(session, symbol, limit=40):
             unique[candle["time"]] = candle
     return [unique[t] for t in sorted(unique)]
 
+async def get_closed_15m_candles(session, symbol, limit=100):
+    data = await bingx_get(
+        session,
+        "/openApi/swap/v2/quote/klines",
+        {"symbol": symbol, "interval": "15m", "limit": limit}
+    )
+
+    if not isinstance(data, list):
+        return []
+
+    now_ms = int(time.time() * 1000)
+    interval_ms = 15 * 60 * 1000
+    unique = {}
+
+    for raw in data:
+        candle = parse_candle(raw)
+        if candle and candle["time"] + interval_ms <= now_ms:
+            unique[candle["time"]] = candle
+
+    return [unique[t] for t in sorted(unique)]
+
 def volume_ratio(candles):
     if len(candles) < 2:
         return None
