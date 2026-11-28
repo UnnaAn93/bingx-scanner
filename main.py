@@ -883,9 +883,30 @@ def seconds_until_next_slot(slots=(1, EMA20_SCAN_MINUTE)):
     next_dt, slot_minute = min(candidates, key=lambda x: x[0])
     return max(1.0, (next_dt - now).total_seconds()), slot_minute
 
+def seconds_until_next_15m_slot():
+    now = datetime.now(KYIV_TZ)
+    current = now.replace(second=0, microsecond=0)
+
+    slots = (1, 16, 31, 46)
+
+    candidates = [
+        current.replace(minute=minute)
+        for minute in slots
+        if minute > current.minute
+    ]
+
+    if candidates:
+        next_run = candidates[0]
+    else:
+        next_hour = current.replace(minute=0) + timedelta(hours=1)
+        next_run = next_hour.replace(minute=1)
+
+    return max(0, (next_run - now).total_seconds())
+
 async def main():
     timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
     connector = aiohttp.TCPConnector(limit=MAX_CONCURRENT_REQUESTS)
+
     async with aiohttp.ClientSession(
         timeout=timeout, connector=connector
     ) as session:
@@ -896,57 +917,127 @@ async def main():
         logger.info("[CONFIG] Свіп перевіряється лише на останній закритій свічці")
         logger.info("[CONFIG] Екстремуми: 8–24 свічки тому")
         logger.info("[CONFIG] Самопінг кожні %s секунд", SELF_PING_INTERVAL_SECONDS)
-        logger.info("[CONFIG] Сканування щогодини о HH:01 за Europe/Kyiv")
+        logger.info("[CONFIG] Сканування 1H за старим розкладом")
+        logger.info("[CONFIG] Перетин EMA 15M о :01, :16, :31, :46")
 
         await send_telegram(
             session,
-            "Бот BingX запущено\\nСамопінг: кожні 4 хвилини\\nСканування: щогодини о HH:01 (Київ)"
+            "Бот BingX запущено\n"
+            "Самопінг: кожні 4 хвилини\n"
+            "Сканування 1H: за старим розкладом\n"
+            "Перетин EMA 15M: після кожної закритої 15M-свічки"
         )
-        ping_task = asyncio.create_task(self_ping_loop(session), name="self_ping")
+
+        ping_task = asyncio.create_task(
+            self_ping_loop(session),
+            name="self_ping"
+        )
+
+        # Запам'ятовуємо час наступних запусків
+        delay_1h, slot_minute = seconds_until_next_slot(
+            (1, EMA20_SCAN_MINUTE)
+        )
+        next_1h = datetime.now(KYIV_TZ) + timedelta(seconds=delay_1h)
+
+        delay_15m = seconds_until_next_15m_slot()
+        next_15m = datetime.now(KYIV_TZ) + timedelta(seconds=delay_15m)
 
         try:
             while True:
-                delay, slot_minute = seconds_until_next_slot((1, EMA20_SCAN_MINUTE))
-                next_time = datetime.now(KYIV_TZ) + timedelta(seconds=delay)
-                mode = "ema20" if slot_minute == EMA20_SCAN_MINUTE else "spike"
+                now = datetime.now(KYIV_TZ)
+
+                delay_1h = max(0, (next_1h - now).total_seconds())
+                delay_15m = max(0, (next_15m - now).total_seconds())
+
+                delay = min(delay_1h, delay_15m)
+
+                next_time = now + timedelta(seconds=delay)
 
                 logger.info(
-                    "[WAIT] Наступне сканування (%s, :%02d): %s",
-                    mode,
-                    slot_minute,
+                    "[WAIT] Наступне сканування: %s",
                     next_time.strftime("%Y-%m-%d %H:%M:%S %Z"),
                 )
-                await asyncio.sleep(delay)
-                try:
-                    await scan_market(session, mode=mode)
 
-                    if mode == "ema20":
-                        await scan_ema50_breakouts(session)
-                        await scan_ema_cross(session)
+                await asyncio.sleep(delay)
+
+                now = datetime.now(KYIV_TZ)
+
+                run_1h = now >= next_1h
+                run_15m = now >= next_15m
+
+                try:
+                    if run_1h:
+                        mode = (
+                            "ema20"
+                            if slot_minute == EMA20_SCAN_MINUTE
+                            else "spike"
+                        )
+
+                        await scan_market(session, mode=mode)
+
+                        if mode == "ema20":
+                            await scan_ema50_breakouts(session)
+                            await scan_ema_cross(session)
+
+                        # Плануємо наступний щогодинний запуск
+                        delay_1h, slot_minute = seconds_until_next_slot(
+                            (1, EMA20_SCAN_MINUTE)
+                        )
+                        next_1h = datetime.now(KYIV_TZ) + timedelta(
+                            seconds=delay_1h
+                        )
+
+                    if run_15m:
+                        await scan_ema_cross_15m(session)
+
+                        # Плануємо наступний 15M-запуск
+                        delay_15m = seconds_until_next_15m_slot()
+                        next_15m = datetime.now(KYIV_TZ) + timedelta(
+                            seconds=delay_15m
+                        )
 
                 except Exception as exc:
                     logger.exception("[SCAN FATAL ERROR]")
-                    await notify_error(session, "Критична помилка циклу сканування", exc)
+                    await notify_error(
+                        session,
+                        "Критична помилка циклу сканування",
+                        exc
+                    )
 
         finally:
             ping_task.cancel()
-            
             await asyncio.gather(ping_task, return_exceptions=True)
+
+
 if __name__ == "__main__":
-    threading.Thread(target=run_health_server, daemon=True).start()
+    threading.Thread(
+        target=run_health_server,
+        daemon=True
+    ).start()
+
     try:
         asyncio.run(main())
+
     except KeyboardInterrupt:
         logger.info("[BOT STOP] Зупинено вручну")
+
     except Exception as exc:
         logger.exception("[BOT CRASH]")
-        # Якщо основний цикл упав, створюємо окрему коротку сесію для аварійного повідомлення.
+
         async def report_crash():
             timeout = aiohttp.ClientTimeout(total=10)
+
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                await notify_error(session, "Бот аварійно завершив роботу", exc)
+                await notify_error(
+                    session,
+                    "Бот аварійно завершив роботу",
+                    exc
+                )
+
         try:
             asyncio.run(report_crash())
         except Exception:
             logger.exception("[CRASH NOTIFICATION ERROR]")
+
         raise
+            
