@@ -878,33 +878,62 @@ def detect_1h_reversal_candle_pattern(candles):
 
     first, second, confirmation = candles[-3:]
 
-    body = abs(second["open"] - second["close"])
+    second_body = abs(second["open"] - second["close"])
+    confirmation_body = abs(
+        confirmation["open"] - confirmation["close"]
+    )
 
-    # LONG: дві червоні свічки, довга нижня тінь,
-    # наступна зелена перекриває тіло другої червоної.
+    # Нижня тінь другої червоної свічки
+    second_lower_wick = (
+        min(second["open"], second["close"]) - second["low"]
+    )
+
+    # Нижня тінь зеленої свічки підтвердження
+    confirmation_lower_wick = (
+        min(confirmation["open"], confirmation["close"])
+        - confirmation["low"]
+    )
+
+    # Верхня тінь другої зеленої свічки
+    second_upper_wick = (
+        second["high"] - max(second["open"], second["close"])
+    )
+
+    # Верхня тінь червоної свічки підтвердження
+    confirmation_upper_wick = (
+        confirmation["high"]
+        - max(confirmation["open"], confirmation["close"])
+    )
+
+    # LONG
     if (
         first["close"] < first["open"]
         and second["close"] < second["open"]
-        and min(second["open"], second["close"]) - second["low"] > body
         and confirmation["close"] > confirmation["open"]
+        and (
+            second_lower_wick > second_body
+            or confirmation_lower_wick > confirmation_body
+        )
         and confirmation["open"] <= second["close"]
         and confirmation["close"] >= second["open"]
     ):
         return "long"
 
-    # SHORT: дзеркальні умови.
+    # SHORT
     if (
         first["close"] > first["open"]
         and second["close"] > second["open"]
-        and second["high"] - max(second["open"], second["close"]) > body
         and confirmation["close"] < confirmation["open"]
+        and (
+            second_upper_wick > second_body
+            or confirmation_upper_wick > confirmation_body
+        )
         and confirmation["open"] >= second["close"]
         and confirmation["close"] <= second["open"]
     ):
         return "short"
 
     return None
-
 
 async def analyze_reversal_pattern_symbol(session, symbol, disp_name, btc_candles):
     try:
