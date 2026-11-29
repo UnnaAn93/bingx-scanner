@@ -871,7 +871,141 @@ async def scan_market(session, mode="spike"):
     logger.info("[SCAN FINISH] Перевірено: %s | Повідомлень: %s | Помилок: %s", len(symbols_to_scan), sent, errors)
     if errors:
         await notify_error(session, "Помилки під час сканування", f"Кількість помилок: {errors}. Деталі дивись у логах Render.")
-        
+
+def detect_1h_reversal_candle_pattern(candles):
+    if len(candles) < 3:
+        return None
+
+    first, second, confirmation = candles[-3:]
+
+    body = abs(second["open"] - second["close"])
+
+    # LONG: дві червоні свічки, довга нижня тінь,
+    # наступна зелена перекриває тіло другої червоної.
+    if (
+        first["close"] < first["open"]
+        and second["close"] < second["open"]
+        and min(second["open"], second["close"]) - second["low"] > body
+        and confirmation["close"] > confirmation["open"]
+        and confirmation["open"] <= second["close"]
+        and confirmation["close"] >= second["open"]
+    ):
+        return "long"
+
+    # SHORT: дзеркальні умови.
+    if (
+        first["close"] > first["open"]
+        and second["close"] > second["open"]
+        and second["high"] - max(second["open"], second["close"]) > body
+        and confirmation["close"] < confirmation["open"]
+        and confirmation["open"] >= second["close"]
+        and confirmation["close"] <= second["open"]
+    ):
+        return "short"
+
+    return None
+
+
+async def analyze_reversal_pattern_symbol(session, symbol, disp_name, btc_candles):
+    try:
+        candles = await get_closed_1h_candles(session, symbol, limit=60)
+        signal = detect_1h_reversal_candle_pattern(candles)
+
+        if signal is None:
+            return None
+
+        correlation = calculate_btc_correlation(candles, btc_candles)
+
+        if correlation is None:
+            return None
+
+        if not (EMA50_CORRELATION_MIN <= correlation <= EMA50_CORRELATION_MAX):
+            return None
+
+        label = (
+            f"{disp_name} ({symbol})"
+            if disp_name and disp_name.replace("-", "").upper() != symbol.replace("-", "").upper()
+            else symbol
+        )
+
+        direction = "📈 LONG" if signal == "long" else "📉 SHORT"
+
+        return (
+            f"{direction} (1H)\n"
+            f"Монета: {label}\n"
+            f"Кореляція з BTC: {correlation:.2f}"
+        )
+
+    except Exception as exc:
+        logger.exception("[REVERSAL PATTERN ERROR] %s", symbol)
+        return {"__error__": f"{symbol}: {exc}"}
+
+
+async def scan_reversal_candle_pattern(session):
+    logger.info("[1H REVERSAL PATTERN SCAN START]")
+
+    try:
+        sym_map = await get_usdt_symbols(session)
+        symbols = [s for s in sorted(sym_map) if s != "BTC-USDT"]
+
+        btc_candles = await get_closed_1h_candles(
+            session, "BTC-USDT", limit=60
+        )
+
+        if len(btc_candles) < CORRELATION_PERIOD + 1:
+            logger.error(
+                "[1H REVERSAL PATTERN] Недостатньо свічок BTC для кореляції"
+            )
+            return
+
+    except Exception as exc:
+        logger.exception("[1H REVERSAL PATTERN INIT ERROR]")
+        await notify_error(
+            session,
+            "Помилка запуску сканера розворотного патерну 1H",
+            exc
+        )
+        return
+
+    results = await asyncio.gather(
+        *(
+            analyze_reversal_pattern_symbol(
+                session,
+                symbol,
+                sym_map.get(symbol, symbol),
+                btc_candles
+            )
+            for symbol in symbols
+        ),
+        return_exceptions=True,
+    )
+
+    sent = 0
+    errors = 0
+
+    for result in results:
+        if isinstance(result, Exception):
+            errors += 1
+            logger.error("[1H REVERSAL PATTERN TASK ERROR] %s", result)
+
+        elif isinstance(result, dict) and "__error__" in result:
+            errors += 1
+            logger.error(
+                "[1H REVERSAL PATTERN SYMBOL ERROR] %s",
+                result["__error__"]
+            )
+
+        elif result and await send_telegram(session, result):
+            sent += 1
+
+    logger.info(
+        "[1H REVERSAL PATTERN SCAN FINISH] Перевірено: %s | "
+        "Повідомлень: %s | Помилок: %s",
+        len(symbols),
+        sent,
+        errors
+    )
+    
 def seconds_until_next_slot(slots=(1, EMA20_SCAN_MINUTE)):
     now = datetime.now(KYIV_TZ)
     candidates = []
@@ -911,18 +1045,15 @@ async def main():
         timeout=timeout,
         connector=connector
     ) as session:
-        logger.info("[BOT START] Новий сканер сплесків об'єму")
+        logger.info("[BOT START] Сканер BingX запущено")
 
-        await send_telegram(
-            session,
-            "Бот BingX запущено"
-        )
+        await send_telegram(session, "Бот BingX запущено")
 
         ping_task = asyncio.create_task(self_ping_loop(session))
 
-        delay_1h, slot_minute = seconds_until_next_slot(
-            (1, EMA20_SCAN_MINUTE)
-        )
+        hourly_slots = (1, 3, EMA20_SCAN_MINUTE)
+
+        delay_1h, slot_minute = seconds_until_next_slot(hourly_slots)
         next_1h = datetime.now(KYIV_TZ) + timedelta(seconds=delay_1h)
 
         delay_15m = seconds_until_next_15m_slot()
@@ -932,13 +1063,10 @@ async def main():
             while True:
                 now = datetime.now(KYIV_TZ)
 
-                await asyncio.sleep(max(
-                    0,
-                    min(
-                        (next_1h - now).total_seconds(),
-                        (next_15m - now).total_seconds()
-                    )
-                ))
+                sleep_1h = (next_1h - now).total_seconds()
+                sleep_15m = (next_15m - now).total_seconds()
+
+                await asyncio.sleep(max(0, min(sleep_1h, sleep_15m)))
 
                 now = datetime.now(KYIV_TZ)
                 run_1h = now >= next_1h
@@ -946,38 +1074,55 @@ async def main():
 
                 if run_1h:
                     current_slot = slot_minute
+
                     delay_1h, slot_minute = seconds_until_next_slot(
-                        (1, EMA20_SCAN_MINUTE)
+                        hourly_slots
                     )
-                    next_1h = datetime.now(KYIV_TZ) + timedelta(seconds=delay_1h)
+                    next_1h = datetime.now(KYIV_TZ) + timedelta(
+                        seconds=delay_1h
+                    )
 
                     try:
-                        mode = "ema20" if current_slot == EMA20_SCAN_MINUTE else "spike"
-                        await scan_market(session, mode=mode)
+                        if current_slot == 1:
+                            await scan_market(session, mode="spike")
 
-                        if mode == "ema20":
+                        elif current_slot == 3:
+                            await scan_reversal_candle_pattern(session)
+
+                        elif current_slot == EMA20_SCAN_MINUTE:
+                            await scan_market(session, mode="ema20")
                             await scan_ema50_breakouts(session)
                             await scan_ema_cross(session)
 
                     except Exception as exc:
                         logger.exception("[1H SCAN ERROR]")
-                        await notify_error(session, "Помилка сканування 1H", exc)
+                        await notify_error(
+                            session,
+                            "Помилка сканування 1H",
+                            exc
+                        )
 
                 if run_15m:
                     delay_15m = seconds_until_next_15m_slot()
-                    next_15m = datetime.now(KYIV_TZ) + timedelta(seconds=delay_15m)
+                    next_15m = datetime.now(KYIV_TZ) + timedelta(
+                        seconds=delay_15m
+                    )
 
                     try:
                         await scan_ema_cross_15m(session)
 
                     except Exception as exc:
                         logger.exception("[15M SCAN ERROR]")
-                        await notify_error(session, "Помилка сканування 15M", exc)
+                        await notify_error(
+                            session,
+                            "Помилка сканування 15M",
+                            exc
+                        )
 
         finally:
             ping_task.cancel()
             await asyncio.gather(ping_task, return_exceptions=True)
-
+            
 if __name__ == "__main__":
     threading.Thread(
         target=run_health_server,
