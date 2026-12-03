@@ -1074,79 +1074,40 @@ async def main():
         timeout=timeout,
         connector=connector
     ) as session:
-        logger.info("[BOT START] Сканер BingX запущено")
+        logger.info("[BOT START] Активний тільки розворотний патерн 1H")
 
-        await send_telegram(session, "Бот BingX запущено")
+        await send_telegram(
+            session,
+            "Бот BingX запущено. Активні сповіщення: розворотний патерн 1H."
+        )
 
         ping_task = asyncio.create_task(self_ping_loop(session))
 
-        hourly_slots = (1, 3, EMA20_SCAN_MINUTE)
-
-        delay_1h, slot_minute = seconds_until_next_slot(hourly_slots)
+        delay_1h, _ = seconds_until_next_slot((3,))
         next_1h = datetime.now(KYIV_TZ) + timedelta(seconds=delay_1h)
-
-        delay_15m = seconds_until_next_15m_slot()
-        next_15m = datetime.now(KYIV_TZ) + timedelta(seconds=delay_15m)
 
         try:
             while True:
                 now = datetime.now(KYIV_TZ)
+                delay = (next_1h - now).total_seconds()
 
-                sleep_1h = (next_1h - now).total_seconds()
-                sleep_15m = (next_15m - now).total_seconds()
+                await asyncio.sleep(max(0, delay))
 
-                await asyncio.sleep(max(0, min(sleep_1h, sleep_15m)))
+                delay_1h, _ = seconds_until_next_slot((3,))
+                next_1h = datetime.now(KYIV_TZ) + timedelta(
+                    seconds=delay_1h
+                )
 
-                now = datetime.now(KYIV_TZ)
-                run_1h = now >= next_1h
-                run_15m = now >= next_15m
+                try:
+                    await scan_reversal_candle_pattern(session)
 
-                if run_1h:
-                    current_slot = slot_minute
-
-                    delay_1h, slot_minute = seconds_until_next_slot(
-                        hourly_slots
+                except Exception as exc:
+                    logger.exception("[1H REVERSAL PATTERN ERROR]")
+                    await notify_error(
+                        session,
+                        "Помилка сканування розворотного патерну 1H",
+                        exc
                     )
-                    next_1h = datetime.now(KYIV_TZ) + timedelta(
-                        seconds=delay_1h
-                    )
-
-                    try:
-                        if current_slot == 1:
-                            await scan_market(session, mode="spike")
-
-                        elif current_slot == 3:
-                            await scan_reversal_candle_pattern(session)
-
-                        elif current_slot == EMA20_SCAN_MINUTE:
-                            await scan_market(session, mode="ema20")
-                            await scan_ema50_breakouts(session)
-                            await scan_ema_cross(session)
-
-                    except Exception as exc:
-                        logger.exception("[1H SCAN ERROR]")
-                        await notify_error(
-                            session,
-                            "Помилка сканування 1H",
-                            exc
-                        )
-
-                if run_15m:
-                    delay_15m = seconds_until_next_15m_slot()
-                    next_15m = datetime.now(KYIV_TZ) + timedelta(
-                        seconds=delay_15m
-                    )
-
-                    try:
-                        await scan_ema_cross_15m(session)
-
-                    except Exception as exc:
-                        logger.exception("[15M SCAN ERROR]")
-                        await notify_error(
-                            session,
-                            "Помилка сканування 15M",
-                            exc
-                        )
 
         finally:
             ping_task.cancel()
