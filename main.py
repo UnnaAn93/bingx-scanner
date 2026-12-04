@@ -4,6 +4,7 @@ import math
 import asyncio
 import threading
 import logging
+import json
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -41,6 +42,9 @@ EMA50_CORRELATION_MIN = -0.50
 EMA50_CORRELATION_MAX = 0.50
 EXCLUDED_PREFIXES = ("NCF", "NCS", "NCC")
 BLACKLIST = set()
+RETEST_STATE_FILE = "reversal_retest_state.json"
+RETEST_ATR_PERIOD = 14
+RETEST_ATR_MULTIPLIER = 0.2
 
 def is_excluded_symbol(symbol: str) -> bool:
     sym = symbol.upper().strip()
@@ -872,6 +876,52 @@ async def scan_market(session, mode="spike"):
     if errors:
         await notify_error(session, "Помилки під час сканування", f"Кількість помилок: {errors}. Деталі дивись у логах Render.")
 
+def calculate_atr(candles, period=14):
+    if len(candles) < period + 1:
+        return None
+
+    true_ranges = []
+
+    for i in range(1, len(candles)):
+        current = candles[i]
+        previous = candles[i - 1]
+
+        true_range = max(
+            current["high"] - current["low"],
+            abs(current["high"] - previous["close"]),
+            abs(current["low"] - previous["close"]),
+        )
+        true_ranges.append(true_range)
+
+    if len(true_ranges) < period:
+        return None
+
+    return sum(true_ranges[-period:]) / period
+
+
+def load_retest_state():
+    if not os.path.exists(RETEST_STATE_FILE):
+        return {}
+
+    try:
+        with open(RETEST_STATE_FILE, "r", encoding="utf-8") as f:
+            state = json.load(f)
+
+        return state if isinstance(state, dict) else {}
+
+    except (OSError, json.JSONDecodeError):
+        logger.exception("Не вдалося завантажити стан ретестів")
+        return {}
+
+
+def save_retest_state(state):
+    temp_file = RETEST_STATE_FILE + ".tmp"
+
+    with open(temp_file, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+    os.replace(temp_file, RETEST_STATE_FILE)
+    
 def detect_1h_reversal_candle_pattern(candles):
     """Патерн розвороту на трьох останніх закритих свічках 1H."""
     if len(candles) < 3:
@@ -879,7 +929,6 @@ def detect_1h_reversal_candle_pattern(candles):
 
     first, signal_candle, confirmation = candles[-3:]
 
-    # LONG: дві червоні, потім зелена.
     first_red = first["close"] < first["open"]
     second_red = signal_candle["close"] < signal_candle["open"]
     confirmation_green = confirmation["close"] > confirmation["open"]
@@ -887,8 +936,13 @@ def detect_1h_reversal_candle_pattern(candles):
     second_body = abs(signal_candle["open"] - signal_candle["close"])
     confirmation_body = abs(confirmation["open"] - confirmation["close"])
 
-    second_lower_wick = min(signal_candle["open"], signal_candle["close"]) - signal_candle["low"]
-    confirmation_lower_wick = min(confirmation["open"], confirmation["close"]) - confirmation["low"]
+    second_lower_wick = min(
+        signal_candle["open"], signal_candle["close"]
+    ) - signal_candle["low"]
+
+    confirmation_lower_wick = min(
+        confirmation["open"], confirmation["close"]
+    ) - confirmation["low"]
 
     if (
         first_red
@@ -901,15 +955,26 @@ def detect_1h_reversal_candle_pattern(candles):
         and confirmation["open"] <= signal_candle["close"]
         and confirmation["close"] >= signal_candle["open"]
     ):
-        return "long"
+        return {
+            "direction": "long",
+            "zone_low": signal_candle["low"],
+            "zone_high": min(
+                signal_candle["open"], signal_candle["close"]
+            ),
+            "confirmation_time": confirmation["time"],
+        }
 
-    # SHORT: дві зелені, потім червона.
     first_green = first["close"] > first["open"]
     second_green = signal_candle["close"] > signal_candle["open"]
     confirmation_red = confirmation["close"] < confirmation["open"]
 
-    second_upper_wick = signal_candle["high"] - max(signal_candle["open"], signal_candle["close"])
-    confirmation_upper_wick = confirmation["high"] - max(confirmation["open"], confirmation["close"])
+    second_upper_wick = signal_candle["high"] - max(
+        signal_candle["open"], signal_candle["close"]
+    )
+
+    confirmation_upper_wick = confirmation["high"] - max(
+        confirmation["open"], confirmation["close"]
+    )
 
     if (
         first_green
@@ -922,51 +987,60 @@ def detect_1h_reversal_candle_pattern(candles):
         and confirmation["open"] >= signal_candle["close"]
         and confirmation["close"] <= signal_candle["open"]
     ):
-        return "short"
+        return {
+            "direction": "short",
+            "zone_low": max(
+                signal_candle["open"], signal_candle["close"]
+            ),
+            "zone_high": signal_candle["high"],
+            "confirmation_time": confirmation["time"],
+        }
 
     return None
-
-async def analyze_reversal_pattern_symbol(session, symbol, disp_name, btc_candles):
+    
+async def analyze_reversal_pattern_symbol(
+    session, symbol, disp_name, btc_candles
+):
     try:
-        candles = await get_closed_1h_candles(session, symbol, limit=60)
-        signal = detect_1h_reversal_candle_pattern(candles)
-
-        if signal is None:
-            return None
-
-        correlation = calculate_btc_correlation(candles, btc_candles)
-
-        if correlation is None:
-            return None
-
-        if not (EMA50_CORRELATION_MIN <= correlation <= EMA50_CORRELATION_MAX):
-            return None
-
-        label = (
-            f"{disp_name} ({symbol})"
-            if disp_name and disp_name.replace("-", "").upper() != symbol.replace("-", "").upper()
-            else symbol
+        candles = await get_closed_1h_candles(
+            session, symbol, limit=60
         )
 
-        direction = "📈 LONG" if signal == "long" else "📉 SHORT"
+        if len(candles) < CORRELATION_PERIOD + 1:
+            return None
 
-        return (
-            f"{direction} (1H)\n"
-            f"Монета: {label}\n"
-            f"Кореляція з BTC: {correlation:.2f}"
-        )
+        pattern = detect_1h_reversal_candle_pattern(candles)
+
+        correlation = None
+
+        if pattern:
+            correlation = calculate_btc_correlation(
+                candles, btc_candles
+            )
+
+        return {
+            "symbol": symbol,
+            "disp_name": disp_name,
+            "candles": candles,
+            "pattern": pattern,
+            "correlation": correlation,
+        }
 
     except Exception as exc:
         logger.exception("[REVERSAL PATTERN ERROR] %s", symbol)
         return {"__error__": f"{symbol}: {exc}"}
-
-
+        
 async def scan_reversal_candle_pattern(session):
     logger.info("[1H REVERSAL PATTERN SCAN START]")
 
+    state = load_retest_state()
+
     try:
         sym_map = await get_usdt_symbols(session)
-        symbols = [s for s in sorted(sym_map) if s != "BTC-USDT"]
+        symbols = [
+            s for s in sorted(sym_map)
+            if s != "BTC-USDT"
+        ]
 
         btc_candles = await get_closed_1h_candles(
             session, "BTC-USDT", limit=60
@@ -1006,16 +1080,135 @@ async def scan_reversal_candle_pattern(session):
     for result in results:
         if isinstance(result, Exception):
             errors += 1
-            logger.error("[1H REVERSAL PATTERN TASK ERROR] %s", result)
+            logger.error(
+                "[1H REVERSAL PATTERN TASK ERROR] %s", result
+            )
+            continue
 
-        elif isinstance(result, dict) and "__error__" in result:
+        if not isinstance(result, dict):
+            continue
+
+        if "__error__" in result:
             errors += 1
             logger.error(
                 "[1H REVERSAL PATTERN SYMBOL ERROR] %s",
                 result["__error__"]
             )
+            continue
 
-        elif result and await send_telegram(session, result):
+        symbol = result["symbol"]
+        disp_name = result["disp_name"]
+        candles = result["candles"]
+        pattern = result["pattern"]
+        correlation = result["correlation"]
+
+        if not candles:
+            continue
+
+        last_candle = candles[-1]
+
+        s_norm = symbol.replace("-", "").upper()
+        d_norm = disp_name.replace("-", "").upper() if disp_name else s_norm
+        label = (
+            f"{disp_name} ({symbol})"
+            if d_norm and d_norm != s_norm
+            else symbol
+        )
+
+        # 1. Спочатку перевіряємо ретест раніше знайденого патерну.
+        saved = state.get(symbol)
+
+        if saved and not saved.get("retested", False):
+            if last_candle["time"] > saved["confirmation_time"]:
+                tolerance = saved["tolerance"]
+
+                expanded_low = saved["zone_low"] - tolerance
+                expanded_high = saved["zone_high"] + tolerance
+
+                touched_zone = (
+                    last_candle["low"] <= expanded_high
+                    and last_candle["high"] >= expanded_low
+                )
+
+                if touched_zone:
+                    if saved["direction"] == "long":
+                        retest_title = "❗📈 Лонг — ретест (1H)"
+                    else:
+                        retest_title = "❗📉 Шорт — ретест (1H)"
+
+                    corr_text = (
+                        f"{saved['correlation']:.2f}"
+                        if saved.get("correlation") is not None
+                        else "н/д"
+                    )
+
+                    message = (
+                        f"{retest_title}\n"
+                        f"Монета: {label}\n"
+                        f"Зона ретесту: "
+                        f"{saved['zone_low']:.8f} – "
+                        f"{saved['zone_high']:.8f}\n"
+                        f"Кореляція з BTC: {corr_text}"
+                    )
+
+                    if await send_telegram(session, message):
+                        saved["retested"] = True
+                        save_retest_state(state)
+                        sent += 1
+
+        # 2. Перевіряємо новий початковий патерн.
+        if not pattern:
+            continue
+
+        confirmation_time = pattern["confirmation_time"]
+
+        # Не надсилаємо повторно той самий патерн.
+        if (
+            saved
+            and saved.get("confirmation_time") == confirmation_time
+        ):
+            continue
+
+        if correlation is None:
+            continue
+
+        if not (
+            EMA50_CORRELATION_MIN
+            <= correlation
+            <= EMA50_CORRELATION_MAX
+        ):
+            continue
+
+        atr = calculate_atr(candles, RETEST_ATR_PERIOD)
+
+        if atr is None:
+            continue
+
+        tolerance = atr * RETEST_ATR_MULTIPLIER
+
+        direction = pattern["direction"]
+        direction_text = (
+            "📈 LONG" if direction == "long" else "📉 SHORT"
+        )
+
+        message = (
+            f"{direction_text} (1H)\n"
+            f"Монета: {label}\n"
+            f"Кореляція з BTC: {correlation:.2f}"
+        )
+
+        if await send_telegram(session, message):
+            state[symbol] = {
+                "direction": direction,
+                "zone_low": pattern["zone_low"],
+                "zone_high": pattern["zone_high"],
+                "confirmation_time": confirmation_time,
+                "tolerance": tolerance,
+                "correlation": correlation,
+                "retested": False,
+            }
+
+            save_retest_state(state)
             sent += 1
 
     logger.info(
