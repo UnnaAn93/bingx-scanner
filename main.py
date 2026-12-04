@@ -873,63 +873,54 @@ async def scan_market(session, mode="spike"):
         await notify_error(session, "Помилки під час сканування", f"Кількість помилок: {errors}. Деталі дивись у логах Render.")
 
 def detect_1h_reversal_candle_pattern(candles):
+    """Патерн розвороту на трьох останніх закритих свічках 1H."""
     if len(candles) < 3:
         return None
 
-    first, second, confirmation = candles[-3:]
+    first, signal_candle, confirmation = candles[-3:]
 
-    second_body = abs(second["open"] - second["close"])
-    confirmation_body = abs(
-        confirmation["open"] - confirmation["close"]
-    )
+    # LONG: дві червоні, потім зелена.
+    first_red = first["close"] < first["open"]
+    second_red = signal_candle["close"] < signal_candle["open"]
+    confirmation_green = confirmation["close"] > confirmation["open"]
 
-    # Нижня тінь другої червоної свічки
-    second_lower_wick = (
-        min(second["open"], second["close"]) - second["low"]
-    )
+    second_body = abs(signal_candle["open"] - signal_candle["close"])
+    confirmation_body = abs(confirmation["open"] - confirmation["close"])
 
-    # Нижня тінь зеленої свічки підтвердження
-    confirmation_lower_wick = (
-        min(confirmation["open"], confirmation["close"])
-        - confirmation["low"]
-    )
+    second_lower_wick = min(signal_candle["open"], signal_candle["close"]) - signal_candle["low"]
+    confirmation_lower_wick = min(confirmation["open"], confirmation["close"]) - confirmation["low"]
 
-    # Верхня тінь другої зеленої свічки
-    second_upper_wick = (
-        second["high"] - max(second["open"], second["close"])
-    )
-
-    # Верхня тінь червоної свічки підтвердження
-    confirmation_upper_wick = (
-        confirmation["high"]
-        - max(confirmation["open"], confirmation["close"])
-    )
-
-    # LONG
     if (
-        first["close"] < first["open"]
-        and second["close"] < second["open"]
-        and confirmation["close"] > confirmation["open"]
+        first_red
+        and second_red
+        and confirmation_green
         and (
             second_lower_wick > second_body
             or confirmation_lower_wick > confirmation_body
         )
-        and confirmation["open"] <= second["close"]
-        and confirmation["close"] >= second["open"]
+        and confirmation["open"] <= signal_candle["close"]
+        and confirmation["close"] >= signal_candle["open"]
     ):
         return "long"
 
-    # SHORT
+    # SHORT: дві зелені, потім червона.
+    first_green = first["close"] > first["open"]
+    second_green = signal_candle["close"] > signal_candle["open"]
+    confirmation_red = confirmation["close"] < confirmation["open"]
+
+    second_upper_wick = signal_candle["high"] - max(signal_candle["open"], signal_candle["close"])
+    confirmation_upper_wick = confirmation["high"] - max(confirmation["open"], confirmation["close"])
+
     if (
-        first["close"] > first["open"]
-        and second["close"] > second["open"]
-        and confirmation["close"] < confirmation["open"]
+        first_green
+        and second_green
+        and confirmation_red
         and (
             second_upper_wick > second_body
             or confirmation_upper_wick > confirmation_body
         )
-        and confirmation["open"] >= second["close"]
-        and confirmation["close"] <= second["open"]
+        and confirmation["open"] >= signal_candle["close"]
+        and confirmation["close"] <= signal_candle["open"]
     ):
         return "short"
 
