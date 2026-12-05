@@ -1029,7 +1029,8 @@ async def analyze_reversal_pattern_symbol(
     except Exception as exc:
         logger.exception("[REVERSAL PATTERN ERROR] %s", symbol)
         return {"__error__": f"{symbol}: {exc}"}
-        
+
+
 async def scan_reversal_candle_pattern(session):
     logger.info("[1H REVERSAL PATTERN SCAN START]")
 
@@ -1115,54 +1116,52 @@ async def scan_reversal_candle_pattern(session):
             else symbol
         )
 
-        # 1. Спочатку перевіряємо ретест раніше знайденого патерну.
+        # 1. Перевіряємо кожну нову закриту свічку
+        # на дотик до зони раніше підтвердженого поглинання.
         saved = state.get(symbol)
 
-        if saved and not saved.get("retested", False):
-            if last_candle["time"] > saved["confirmation_time"]:
-                tolerance = saved["tolerance"]
+        if saved and last_candle["time"] > saved["confirmation_time"]:
+            tolerance = saved["tolerance"]
 
-                expanded_low = saved["zone_low"] - tolerance
-                expanded_high = saved["zone_high"] + tolerance
+            expanded_low = saved["zone_low"] - tolerance
+            expanded_high = saved["zone_high"] + tolerance
 
-                touched_zone = (
-                    last_candle["low"] <= expanded_high
-                    and last_candle["high"] >= expanded_low
+            touched_zone = (
+                last_candle["low"] <= expanded_high
+                and last_candle["high"] >= expanded_low
+            )
+
+            if touched_zone:
+                if saved["direction"] == "long":
+                    retest_title = "❗📈 Лонг — ретест (1H)"
+                else:
+                    retest_title = "❗📉 Шорт — ретест (1H)"
+
+                corr_text = (
+                    f"{saved['correlation']:.2f}"
+                    if saved.get("correlation") is not None
+                    else "н/д"
                 )
 
-                if touched_zone:
-                    if saved["direction"] == "long":
-                        retest_title = "❗📈 Лонг — ретест (1H)"
-                    else:
-                        retest_title = "❗📉 Шорт — ретест (1H)"
+                message = (
+                    f"{retest_title}\n"
+                    f"Монета: {label}\n"
+                    f"Зона ретесту: "
+                    f"{saved['zone_low']:.8f} – "
+                    f"{saved['zone_high']:.8f}\n"
+                    f"Кореляція з BTC: {corr_text}"
+                )
 
-                    corr_text = (
-                        f"{saved['correlation']:.2f}"
-                        if saved.get("correlation") is not None
-                        else "н/д"
-                    )
+                if await send_telegram(session, message):
+                    sent += 1
 
-                    message = (
-                        f"{retest_title}\n"
-                        f"Монета: {label}\n"
-                        f"Зона ретесту: "
-                        f"{saved['zone_low']:.8f} – "
-                        f"{saved['zone_high']:.8f}\n"
-                        f"Кореляція з BTC: {corr_text}"
-                    )
-
-                    if await send_telegram(session, message):
-                        saved["retested"] = True
-                        save_retest_state(state)
-                        sent += 1
-
-        # 2. Перевіряємо новий початковий патерн.
+        # 2. Перевіряємо нове початкове поглинання.
         if not pattern:
             continue
 
         confirmation_time = pattern["confirmation_time"]
 
-        # Не надсилаємо повторно той самий патерн.
+        # Не надсилаємо повторно той самий початковий патерн.
         if (
             saved
             and saved.get("confirmation_time") == confirmation_time
@@ -1205,7 +1204,6 @@ async def scan_reversal_candle_pattern(session):
                 "confirmation_time": confirmation_time,
                 "tolerance": tolerance,
                 "correlation": correlation,
-                "retested": False,
             }
 
             save_retest_state(state)
@@ -1217,7 +1215,8 @@ async def scan_reversal_candle_pattern(session):
         len(symbols),
         sent,
         errors
-    )
+        )
+    
     
 def seconds_until_next_slot(slots=(1, EMA20_SCAN_MINUTE)):
     now = datetime.now(KYIV_TZ)
