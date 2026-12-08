@@ -973,197 +973,253 @@ def get_wick_signals(candle):
 
 
 async def initialize_wick_state(session):
-    logger.info("[WICK INIT] Завантаження історії за 24 години")
-
     state = load_wick_state()
-
-    try:
-        sym_map = await get_usdt_symbols(session)
-        symbols = [
-            s for s in sorted(sym_map)
-            if s != "BTC-USDT"
-        ]
-    except Exception as exc:
-        logger.exception("[WICK INIT ERROR]")
-        await notify_error(session, "Помилка завантаження історії тіней", exc)
-        return
+    symbols = await get_usdt_symbols(session)
 
     cutoff = int(time.time() * 1000) - WICK_HISTORY_HOURS * INTERVAL_MS
 
-    async def load_symbol_history(symbol):
+    for symbol in symbols:
         try:
-            candles = await get_closed_1h_candles(
-                session, symbol, limit=40
-            )
-            return symbol, candles
-        except Exception:
-            logger.exception("[WICK HISTORY ERROR] %s", symbol)
-            return symbol, []
+            candles = await get_closed_1h_candles(session, symbol, limit=40)
+            candles = [c for c in candles if c["time"] >= cutoff]
 
-    results = await asyncio.gather(
-        *(load_symbol_history(s) for s in symbols)
-    )
-
-    added = 0
-
-    for symbol, candles in results:
-        if not candles:
-            continue
-
-        symbol_state = state.setdefault(symbol, {
-            "last_processed": 0,
-            "pending": [],
-        })
-
-        pending = symbol_state.setdefault("pending", [])
-        known = {
-            (item["time"], item["side"])
-            for item in pending
-        }
-
-        for candle in candles:
-            if candle["time"] < cutoff:
+            if not candles:
                 continue
 
-            for signal in get_wick_signals(candle):
-                key = (signal["time"], signal["side"])
+            symbol_state = state.setdefault(
+                symbol,
+                {"last_processed": 0, "pending": []}
+            )
 
-                if key in known:
+            pending = symbol_state.setdefault("pending", [])
+
+            # Зберігаємо тільки актуальні рівні за останні 24 години.
+            pending = [
+                p for p in pending
+                if p.get("time", 0) >= cutoff
+            ]
+
+            # Якщо рівень уже є, не перезаписуємо його історичними даними.
+            for side in ("lower", "upper"):
+                if any(p["side"] == side for p in pending):
                     continue
 
-                pending.append(signal)
-                known.add(key)
-                added += 1
+                candidates = []
 
-        symbol_state["last_processed"] = max(
-            symbol_state.get("last_processed", 0),
-            candles[-1]["time"]
-        )
+                for candle in candles:
+                    body = abs(candle["close"] - candle["open"])
+
+                    lower_wick = (
+                        min(candle["open"], candle["close"]) - candle["low"]
+                    )
+                    upper_wick = (
+                        candle["high"] - max(candle["open"], candle["close"])
+                    )
+
+                    if side == "lower" and lower_wick > body:
+                        candidates.append({
+                            "side": "lower",
+                            "level": candle["low"],
+                            "time": candle["time"],
+                        })
+
+                    elif side == "upper" and upper_wick > body:
+                        candidates.append({
+                            "side": "upper",
+                            "level": candle["high"],
+                            "time": candle["time"],
+                        })
+
+                if candidates:
+                    if side == "lower":
+                        pending.append(min(candidates, key=lambda x: x["level"]))
+                    else:
+                        pending.append(max(candidates, key=lambda x: x["level"]))
+
+            symbol_state["pending"] = pending
+            symbol_state["last_processed"] = max(
+                symbol_state.get("last_processed", 0),
+                candles[-1]["time"]
+            )
+
+        except Exception as e:
+            logger.exception(
+                "[WICK INIT ERROR] %s: %s", symbol, e
+            )
 
     save_wick_state(state)
-
-    logger.info(
-        "[WICK INIT FINISH] Перевірено: %s | Запам'ятовано свічок: %s",
-        len(symbols),
-        added,
-    )
-
-
+    
 async def scan_wick_sweeps(session):
-    logger.info("[WICK SCAN START]")
-
     state = load_wick_state()
+    symbols = await get_usdt_symbols(session)
 
-    try:
-        sym_map = await get_usdt_symbols(session)
-        symbols = [
-            s for s in sorted(sym_map)
-            if s != "BTC-USDT"
-        ]
-    except Exception as exc:
-        logger.exception("[WICK SCAN INIT ERROR]")
-        await notify_error(session, "Помилка запуску сканера свіпів тіней", exc)
-        return
+    cutoff = int(time.time() * 1000) - WICK_HISTORY_HOURS * INTERVAL_MS
 
-    async def load_last_candle(symbol):
+    for symbol in symbols:
         try:
-            candles = await get_closed_1h_candles(
-                session, symbol, limit=3
-            )
-            return symbol, candles[-1] if candles else None
-        except Exception:
-            logger.exception("[WICK SCAN ERROR] %s", symbol)
-            return symbol, None
+            candles = await get_closed_1h_candles(session, symbol, limit=40)
 
-    results = await asyncio.gather(
-        *(load_last_candle(s) for s in symbols)
-    )
-
-    sent = 0
-
-    for symbol, candle in results:
-        if candle is None:
-            continue
-
-        symbol_state = state.setdefault(symbol, {
-            "last_processed": 0,
-            "pending": [],
-        })
-
-        last_processed = symbol_state.get("last_processed", 0)
-
-        if candle["time"] <= last_processed:
-            continue
-
-        pending = symbol_state.setdefault("pending", [])
-        remaining = []
-
-        label = sym_map.get(symbol, symbol)
-
-        for saved in pending:
-            # Свічка не може свіпнути саму себе.
-            if candle["time"] <= saved["time"]:
-                remaining.append(saved)
+            if len(candles) < 15:
                 continue
 
-            if saved["side"] == "lower":
-                swept = (
-                    candle["low"] < saved["level"]
-                    and candle["close"] > saved["level"]
-                )
+            candles = [c for c in candles if c["time"] >= cutoff]
+            if not candles:
+                continue
 
-                title = "❗⬆️ Ретест нижньої тіні"
-
-            else:
-                swept = (
-                    candle["high"] > saved["level"]
-                    and candle["close"] < saved["level"]
-                )
-
-                title = "❗⬇️ Ретест верховної тіні"
-
-            if swept:
-                message = (
-                    f"{title} (1H)\n"
-                    f"Монета: {label}\n"
-                    f"Рівень: {saved['level']:.8f}"
-                )
-
-                if await send_telegram(session, message):
-                    sent += 1
-                else:
-                    remaining.append(saved)
-            else:
-                remaining.append(saved)
-
-        symbol_state["pending"] = remaining
-
-        # Перевіряємо нову закриту свічку на довгу тінь.
-        for signal in get_wick_signals(candle):
-            if signal["side"] == "lower":
-                title = "⬆️ Свіп — тінь знизу"
-            else:
-                title = "⬇️ Свіп — тінь зверху"
-
-            message = (
-                f"{title} (1H)\n"
-                f"Монета: {label}\n"
-                f"Рівень: {signal['level']:.8f}"
+            symbol_state = state.setdefault(
+                symbol,
+                {"last_processed": 0, "pending": []}
             )
 
-            if await send_telegram(session, message):
-                symbol_state["pending"].append(signal)
-                sent += 1
+            pending = symbol_state.setdefault("pending", [])
+            last_processed = symbol_state.get("last_processed", 0)
 
-        symbol_state["last_processed"] = candle["time"]
+            new_candles = [
+                c for c in candles
+                if c["time"] > last_processed
+            ]
+
+            if not new_candles:
+                continue
+
+            for candle in new_candles:
+                atr = calculate_atr(
+                    [c for c in candles if c["time"] <= candle["time"]],
+                    14
+                )
+
+                # Спочатку перевіряємо вже збережені рівні.
+                for level in pending[:]:
+                    if candle["time"] <= level["time"]:
+                        continue
+
+                    price = level["level"]
+                    side = level["side"]
+
+                    if side == "lower":
+                        # Свіп нижньої тіні.
+                        if candle["low"] < price and candle["close"] > price:
+                            await send_telegram(
+                                session,
+                                f"❗⬆️ Ретест нижньої тіні\n"
+                                f"{symbol}\n"
+                                f"Рівень: {price}"
+                            )
+                            pending.remove(level)
+                            continue
+
+                        # Ретест нижньої тіні без свіпу.
+                        if (
+                            atr is not None
+                            and candle["low"] >= price
+                            and candle["low"] - price <= atr * 0.2
+                            and candle["close"] > candle["open"]
+                        ):
+                            await send_telegram(
+                                session,
+                                f"❗⬆️ Ретест нижньої тіні без свіпу\n"
+                                f"{symbol}\n"
+                                f"Рівень: {price}"
+                            )
+                            pending.remove(level)
+                            continue
+
+                    elif side == "upper":
+                        # Свіп верхньої тіні.
+                        if candle["high"] > price and candle["close"] < price:
+                            await send_telegram(
+                                session,
+                                f"❗⬇️ Ретест верхньої тіні\n"
+                                f"{symbol}\n"
+                                f"Рівень: {price}"
+                            )
+                            pending.remove(level)
+                            continue
+
+                        # Ретест верхньої тіні без свіпу.
+                        if (
+                            atr is not None
+                            and candle["high"] <= price
+                            and price - candle["high"] <= atr * 0.2
+                            and candle["close"] < candle["open"]
+                        ):
+                            await send_telegram(
+                                session,
+                                f"❗⬇️ Ретест верхньої тіні без свіпу\n"
+                                f"{symbol}\n"
+                                f"Рівень: {price}"
+                            )
+                            pending.remove(level)
+                            continue
+
+                # Після перевірки старих рівнів шукаємо нові тіні.
+                body = abs(candle["close"] - candle["open"])
+
+                lower_wick = (
+                    min(candle["open"], candle["close"]) - candle["low"]
+                )
+                upper_wick = (
+                    candle["high"] - max(candle["open"], candle["close"])
+                )
+
+                # Нижня тінь: зберігаємо тільки новий нижчий мінімум.
+                if lower_wick > body:
+                    existing = next(
+                        (p for p in pending if p["side"] == "lower"),
+                        None
+                    )
+
+                    if existing is None or candle["low"] < existing["level"]:
+                        if existing is not None:
+                            pending.remove(existing)
+
+                        pending.append({
+                            "side": "lower",
+                            "level": candle["low"],
+                            "time": candle["time"],
+                        })
+
+                        await send_telegram(
+                            session,
+                            f"⬆️ Свіп — тінь знизу\n"
+                            f"{symbol}\n"
+                            f"Рівень: {candle['low']}"
+                        )
+
+                # Верхня тінь: зберігаємо тільки новий вищий максимум.
+                if upper_wick > body:
+                    existing = next(
+                        (p for p in pending if p["side"] == "upper"),
+                        None
+                    )
+
+                    if existing is None or candle["high"] > existing["level"]:
+                        if existing is not None:
+                            pending.remove(existing)
+
+                        pending.append({
+                            "side": "upper",
+                            "level": candle["high"],
+                            "time": candle["time"],
+                        })
+
+                        await send_telegram(
+                            session,
+                            f"⬇️ Свіп — тінь зверху\n"
+                            f"{symbol}\n"
+                            f"Рівень: {candle['high']}"
+                        )
+
+                symbol_state["last_processed"] = candle["time"]
+
+            symbol_state["pending"] = pending
+
+        except Exception as e:
+            logger.exception(
+                "[WICK SCAN ERROR] %s: %s", symbol, e
+            )
 
     save_wick_state(state)
-
-    logger.info(
-        "[WICK SCAN FINISH] Перевірено: %s | Повідомлень: %s",
-        len(symbols),
-        sent,
-        )
     
 def detect_1h_reversal_candle_pattern(candles):
     """Патерн розвороту на трьох останніх закритих свічках 1H."""
