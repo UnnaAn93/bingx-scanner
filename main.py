@@ -1121,7 +1121,6 @@ async def initialize_wick_state(session):
 
     save_wick_state(state)
 
-
 async def scan_wick_sweeps(session):
     state = load_wick_state()
     symbols = await get_usdt_symbols(session)
@@ -1194,7 +1193,13 @@ async def scan_wick_sweeps(session):
                     14
                 )
 
-                # Спочатку перевіряємо вже збережені рівні.
+                # Позначаємо, чи спрацював старий рівень на цій свічці.
+                level_triggered = False
+
+                # ==================================================
+                # 1. ПЕРЕВІРКА РАНІШЕ ЗБЕРЕЖЕНИХ РІВНІВ
+                # ==================================================
+
                 for level in pending[:]:
                     if candle["time"] <= level["time"]:
                         continue
@@ -1202,8 +1207,13 @@ async def scan_wick_sweeps(session):
                     price = level["level"]
                     side = level["side"]
 
+                    # ----------------------------------------------
+                    # НИЖНЯ ТІНЬ
+                    # ----------------------------------------------
                     if side == "lower":
-                        # Свіп нижньої тіні.
+
+                        # Свіп нижньої тіні:
+                        # ціна проколола рівень і закрилася вище нього.
                         if (
                             candle["low"] < price
                             and candle["close"] > price
@@ -1211,16 +1221,19 @@ async def scan_wick_sweeps(session):
                             if send_notification:
                                 await send_telegram(
                                     session,
-                                    f"❗⬆️ Ретест нижньої тіні\n"
+                                    f"❗⏫ Свіп нижньої тіні\n"
                                     f"{symbol}\n"
                                     f"Рівень: {price}\n"
                                     f"Кореляція з BTC: {btc_correlation}"
                                 )
 
                             pending.remove(level)
+                            level_triggered = True
                             continue
 
-                        # Ретест нижньої тіні без свіпу.
+                        # Ретест нижньої тіні без свіпу:
+                        # ціна не пробила рівень, підійшла до нього
+                        # на відстань до 0.2 ATR і закрилася зростанням.
                         if (
                             atr is not None
                             and candle["low"] >= price
@@ -1237,10 +1250,16 @@ async def scan_wick_sweeps(session):
                                 )
 
                             pending.remove(level)
+                            level_triggered = True
                             continue
 
+                    # ----------------------------------------------
+                    # ВЕРХНЯ ТІНЬ
+                    # ----------------------------------------------
                     elif side == "upper":
-                        # Свіп верхньої тіні.
+
+                        # Свіп верхньої тіні:
+                        # ціна проколола рівень і закрилася нижче нього.
                         if (
                             candle["high"] > price
                             and candle["close"] < price
@@ -1248,16 +1267,19 @@ async def scan_wick_sweeps(session):
                             if send_notification:
                                 await send_telegram(
                                     session,
-                                    f"❗⬇️ Ретест верхньої тіні\n"
+                                    f"❗⏬ Свіп верхньої тіні\n"
                                     f"{symbol}\n"
                                     f"Рівень: {price}\n"
                                     f"Кореляція з BTC: {btc_correlation}"
                                 )
 
                             pending.remove(level)
+                            level_triggered = True
                             continue
 
-                        # Ретест верхньої тіні без свіпу.
+                        # Ретест верхньої тіні без свіпу:
+                        # ціна не пробила рівень, підійшла до нього
+                        # на відстань до 0.2 ATR і закрилася зниженням.
                         if (
                             atr is not None
                             and candle["high"] <= price
@@ -1274,9 +1296,19 @@ async def scan_wick_sweeps(session):
                                 )
 
                             pending.remove(level)
+                            level_triggered = True
                             continue
 
-                # Після перевірки старих рівнів шукаємо нові тіні.
+                # Якщо старий рівень спрацював,
+                # не шукаємо на цій самій свічці нову тінь.
+                if level_triggered:
+                    symbol_state["last_processed"] = candle["time"]
+                    continue
+
+                # ==================================================
+                # 2. ВИЗНАЧЕННЯ ТІНІ ПОТОЧНОЇ СВІЧКИ
+                # ==================================================
+
                 body = abs(
                     candle["close"] - candle["open"]
                 )
@@ -1285,13 +1317,19 @@ async def scan_wick_sweeps(session):
                     min(candle["open"], candle["close"])
                     - candle["low"]
                 )
+
                 upper_wick = (
                     candle["high"]
                     - max(candle["open"], candle["close"])
                 )
 
-                # Нижня тінь: зберігаємо тільки новий нижчий мінімум.
+                # ==================================================
+                # 3. НОВА НИЖНЯ ТІНЬ
+                # ==================================================
+
+                # Нижня тінь повинна бути довшою за тіло свічки.
                 if lower_wick > body:
+
                     existing = next(
                         (
                             p for p in pending
@@ -1300,6 +1338,7 @@ async def scan_wick_sweeps(session):
                         None
                     )
 
+                    # Зберігаємо тільки новий нижчий мінімум.
                     if (
                         existing is None
                         or candle["low"] < existing["level"]
@@ -1313,17 +1352,24 @@ async def scan_wick_sweeps(session):
                             "time": candle["time"],
                         })
 
+                        # Повідомлення про закриття свічки
+                        # з нижньою тінню.
                         if send_notification:
                             await send_telegram(
                                 session,
-                                f"⬆️ Свіп — тінь знизу\n"
+                                f"⬆️ Закриття свічки з нижньою тінню\n"
                                 f"{symbol}\n"
                                 f"Рівень: {candle['low']}\n"
                                 f"Кореляція з BTC: {btc_correlation}"
                             )
 
-                # Верхня тінь: зберігаємо тільки новий вищий максимум.
+                # ==================================================
+                # 4. НОВА ВЕРХНЯ ТІНЬ
+                # ==================================================
+
+                # Верхня тінь повинна бути довшою за тіло свічки.
                 if upper_wick > body:
+
                     existing = next(
                         (
                             p for p in pending
@@ -1332,6 +1378,7 @@ async def scan_wick_sweeps(session):
                         None
                     )
 
+                    # Зберігаємо тільки новий вищий максимум.
                     if (
                         existing is None
                         or candle["high"] > existing["level"]
@@ -1345,15 +1392,18 @@ async def scan_wick_sweeps(session):
                             "time": candle["time"],
                         })
 
+                        # Повідомлення про закриття свічки
+                        # з верхньою тінню.
                         if send_notification:
                             await send_telegram(
                                 session,
-                                f"⬇️ Свіп — тінь зверху\n"
+                                f"⬇️ Закриття свічки з верхньою тінню\n"
                                 f"{symbol}\n"
                                 f"Рівень: {candle['high']}\n"
                                 f"Кореляція з BTC: {btc_correlation}"
                             )
 
+                # Оновлюємо час останньої обробленої свічки.
                 symbol_state["last_processed"] = candle["time"]
 
             symbol_state["pending"] = pending
