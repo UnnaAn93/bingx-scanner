@@ -1042,7 +1042,7 @@ async def initialize_wick_state(session):
     for symbol in symbols:
         try:
             candles = await get_closed_1h_candles(
-                session, symbol, limit=40
+                session, symbol, limit=60
             )
             candles = [
                 c for c in candles
@@ -1134,7 +1134,7 @@ async def scan_wick_sweeps(session):
     # Завантажуємо свічки BTC один раз за цикл сканування.
     try:
         btc_candles = await get_closed_1h_candles(
-            session, "BTC-USDT", limit=40
+            session, "BTC-USDT", limit=60
         )
     except Exception as e:
         logger.exception("[WICK BTC DATA ERROR]: %s", e)
@@ -1143,7 +1143,7 @@ async def scan_wick_sweeps(session):
     for symbol in symbols:
         try:
             candles = await get_closed_1h_candles(
-                session, symbol, limit=40
+                session, symbol, limit=60
             )
 
             if len(candles) < 15:
