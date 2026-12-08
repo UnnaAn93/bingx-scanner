@@ -46,7 +46,7 @@ RETEST_STATE_FILE = "reversal_retest_state.json"
 RETEST_ATR_PERIOD = 14
 RETEST_ATR_MULTIPLIER = 0.2
 WICK_STATE_FILE = "wick_sweep_state.json"
-WICK_HISTORY_HOURS = 24
+WICK_HISTORY_HOURS = 48
 
 def is_excluded_symbol(symbol: str) -> bool:
     sym = symbol.upper().strip()
