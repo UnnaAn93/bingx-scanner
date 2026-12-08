@@ -45,6 +45,8 @@ BLACKLIST = set()
 RETEST_STATE_FILE = "reversal_retest_state.json"
 RETEST_ATR_PERIOD = 14
 RETEST_ATR_MULTIPLIER = 0.2
+WICK_STATE_FILE = "wick_sweep_state.json"
+WICK_HISTORY_HOURS = 24
 
 def is_excluded_symbol(symbol: str) -> bool:
     sym = symbol.upper().strip()
@@ -921,6 +923,247 @@ def save_retest_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
     os.replace(temp_file, RETEST_STATE_FILE)
+
+def load_wick_state():
+    if not os.path.exists(WICK_STATE_FILE):
+        return {}
+
+    try:
+        with open(WICK_STATE_FILE, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        return state if isinstance(state, dict) else {}
+
+    except (OSError, json.JSONDecodeError):
+        logger.exception("Не вдалося завантажити стан свічок із тінями")
+        return {}
+
+
+def save_wick_state(state):
+    temp_file = WICK_STATE_FILE + ".tmp"
+
+    with open(temp_file, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+    os.replace(temp_file, WICK_STATE_FILE)
+
+
+def get_wick_signals(candle):
+    body = abs(candle["close"] - candle["open"])
+
+    lower_wick = min(candle["open"], candle["close"]) - candle["low"]
+    upper_wick = candle["high"] - max(candle["open"], candle["close"])
+
+    signals = []
+
+    if lower_wick > body:
+        signals.append({
+            "side": "lower",
+            "level": candle["low"],
+            "time": candle["time"],
+        })
+
+    if upper_wick > body:
+        signals.append({
+            "side": "upper",
+            "level": candle["high"],
+            "time": candle["time"],
+        })
+
+    return signals
+
+
+async def initialize_wick_state(session):
+    logger.info("[WICK INIT] Завантаження історії за 24 години")
+
+    state = load_wick_state()
+
+    try:
+        sym_map = await get_usdt_symbols(session)
+        symbols = [
+            s for s in sorted(sym_map)
+            if s != "BTC-USDT"
+        ]
+    except Exception as exc:
+        logger.exception("[WICK INIT ERROR]")
+        await notify_error(session, "Помилка завантаження історії тіней", exc)
+        return
+
+    cutoff = int(time.time() * 1000) - WICK_HISTORY_HOURS * INTERVAL_MS
+
+    async def load_symbol_history(symbol):
+        try:
+            candles = await get_closed_1h_candles(
+                session, symbol, limit=40
+            )
+            return symbol, candles
+        except Exception:
+            logger.exception("[WICK HISTORY ERROR] %s", symbol)
+            return symbol, []
+
+    results = await asyncio.gather(
+        *(load_symbol_history(s) for s in symbols)
+    )
+
+    added = 0
+
+    for symbol, candles in results:
+        if not candles:
+            continue
+
+        symbol_state = state.setdefault(symbol, {
+            "last_processed": 0,
+            "pending": [],
+        })
+
+        pending = symbol_state.setdefault("pending", [])
+        known = {
+            (item["time"], item["side"])
+            for item in pending
+        }
+
+        for candle in candles:
+            if candle["time"] < cutoff:
+                continue
+
+            for signal in get_wick_signals(candle):
+                key = (signal["time"], signal["side"])
+
+                if key in known:
+                    continue
+
+                pending.append(signal)
+                known.add(key)
+                added += 1
+
+        symbol_state["last_processed"] = max(
+            symbol_state.get("last_processed", 0),
+            candles[-1]["time"]
+        )
+
+    save_wick_state(state)
+
+    logger.info(
+        "[WICK INIT FINISH] Перевірено: %s | Запам'ятовано свічок: %s",
+        len(symbols),
+        added,
+    )
+
+
+async def scan_wick_sweeps(session):
+    logger.info("[WICK SCAN START]")
+
+    state = load_wick_state()
+
+    try:
+        sym_map = await get_usdt_symbols(session)
+        symbols = [
+            s for s in sorted(sym_map)
+            if s != "BTC-USDT"
+        ]
+    except Exception as exc:
+        logger.exception("[WICK SCAN INIT ERROR]")
+        await notify_error(session, "Помилка запуску сканера свіпів тіней", exc)
+        return
+
+    async def load_last_candle(symbol):
+        try:
+            candles = await get_closed_1h_candles(
+                session, symbol, limit=3
+            )
+            return symbol, candles[-1] if candles else None
+        except Exception:
+            logger.exception("[WICK SCAN ERROR] %s", symbol)
+            return symbol, None
+
+    results = await asyncio.gather(
+        *(load_last_candle(s) for s in symbols)
+    )
+
+    sent = 0
+
+    for symbol, candle in results:
+        if candle is None:
+            continue
+
+        symbol_state = state.setdefault(symbol, {
+            "last_processed": 0,
+            "pending": [],
+        })
+
+        last_processed = symbol_state.get("last_processed", 0)
+
+        if candle["time"] <= last_processed:
+            continue
+
+        pending = symbol_state.setdefault("pending", [])
+        remaining = []
+
+        label = sym_map.get(symbol, symbol)
+
+        for saved in pending:
+            # Свічка не може свіпнути саму себе.
+            if candle["time"] <= saved["time"]:
+                remaining.append(saved)
+                continue
+
+            if saved["side"] == "lower":
+                swept = (
+                    candle["low"] < saved["level"]
+                    and candle["close"] > saved["level"]
+                )
+
+                title = "❗⬆️ Ретест нижньої тіні"
+
+            else:
+                swept = (
+                    candle["high"] > saved["level"]
+                    and candle["close"] < saved["level"]
+                )
+
+                title = "❗⬇️ Ретест верховної тіні"
+
+            if swept:
+                message = (
+                    f"{title} (1H)\n"
+                    f"Монета: {label}\n"
+                    f"Рівень: {saved['level']:.8f}"
+                )
+
+                if await send_telegram(session, message):
+                    sent += 1
+                else:
+                    remaining.append(saved)
+            else:
+                remaining.append(saved)
+
+        symbol_state["pending"] = remaining
+
+        # Перевіряємо нову закриту свічку на довгу тінь.
+        for signal in get_wick_signals(candle):
+            if signal["side"] == "lower":
+                title = "⬆️ Свіп — тінь знизу"
+            else:
+                title = "⬇️ Свіп — тінь зверху"
+
+            message = (
+                f"{title} (1H)\n"
+                f"Монета: {label}\n"
+                f"Рівень: {signal['level']:.8f}"
+            )
+
+            if await send_telegram(session, message):
+                symbol_state["pending"].append(signal)
+                sent += 1
+
+        symbol_state["last_processed"] = candle["time"]
+
+    save_wick_state(state)
+
+    logger.info(
+        "[WICK SCAN FINISH] Перевірено: %s | Повідомлень: %s",
+        len(symbols),
+        sent,
+        )
     
 def detect_1h_reversal_candle_pattern(candles):
     """Патерн розвороту на трьох останніх закритих свічках 1H."""
@@ -1228,7 +1471,21 @@ def seconds_until_next_slot(slots=(1, EMA20_SCAN_MINUTE)):
         candidates.append((dt, m))
     next_dt, slot_minute = min(candidates, key=lambda x: x[0])
     return max(1.0, (next_dt - now).total_seconds()), slot_minute
+    
+async def ema_cross_15m_loop(session):
+    while True:
+        delay = seconds_until_next_15m_slot()
+        await asyncio.sleep(delay)
 
+        try:
+            await scan_ema_cross_15m(session)
+        except Exception as exc:
+            logger.exception("[EMA CROSS 15M LOOP ERROR]")
+            await notify_error(
+                session,
+                "Помилка сканування перетину EMA 20/50 на 15M",
+                exc,
+            )
 def seconds_until_next_15m_slot():
     now = datetime.now(KYIV_TZ)
     current = now.replace(second=0, microsecond=0)
@@ -1257,14 +1514,25 @@ async def main():
         timeout=timeout,
         connector=connector
     ) as session:
-        logger.info("[BOT START] Активний тільки розворотний патерн 1H")
+        logger.info(
+            "[BOT START] Активні сповіщення: поглинання 1H, "
+            "свіпи тіней 1H, перетин EMA 20/50 на 15M"
+        )
 
         await send_telegram(
             session,
-            "Бот BingX запущено. Активні сповіщення: розворотний патерн 1H."
+            "Бот BingX запущено.\n"
+            "Активні сповіщення:\n"
+            "• Поглинання та ретест 1H\n"
+            "• Свіпи тіней та їхні ретести 1H\n"
+            "• Перетин EMA 20/50 на 15M"
         )
 
+        # Завантажуємо історичні свічки за останні 24 години.
+        await initialize_wick_state(session)
+
         ping_task = asyncio.create_task(self_ping_loop(session))
+        ema_task = asyncio.create_task(ema_cross_15m_loop(session))
 
         delay_1h, _ = seconds_until_next_slot((3,))
         next_1h = datetime.now(KYIV_TZ) + timedelta(seconds=delay_1h)
@@ -1282,19 +1550,29 @@ async def main():
                 )
 
                 try:
+                    # Чинний сигнал поглинання та його ретест.
                     await scan_reversal_candle_pattern(session)
 
+                    # Окремий сканер тіней та їхніх свіпів.
+                    await scan_wick_sweeps(session)
+
                 except Exception as exc:
-                    logger.exception("[1H REVERSAL PATTERN ERROR]")
+                    logger.exception("[1H SCAN ERROR]")
                     await notify_error(
                         session,
-                        "Помилка сканування розворотного патерну 1H",
+                        "Помилка сканування сигналів 1H",
                         exc
                     )
 
         finally:
             ping_task.cancel()
-            await asyncio.gather(ping_task, return_exceptions=True)
+            ema_task.cancel()
+
+            await asyncio.gather(
+                ping_task,
+                ema_task,
+                return_exceptions=True
+            )
             
 if __name__ == "__main__":
     threading.Thread(
