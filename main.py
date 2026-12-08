@@ -971,6 +971,67 @@ def get_wick_signals(candle):
 
     return signals
 
+def calculate_wick_btc_correlation(candles, btc_candles):
+    try:
+        coin_map = {
+            c["time"]: float(c["close"])
+            for c in candles
+        }
+        btc_map = {
+            c["time"]: float(c["close"])
+            for c in btc_candles
+        }
+
+        common_times = sorted(set(coin_map) & set(btc_map))
+
+        if len(common_times) < 16:
+            return None
+
+        coin_returns = []
+        btc_returns = []
+
+        for i in range(1, len(common_times)):
+            prev_time = common_times[i - 1]
+            curr_time = common_times[i]
+
+            if coin_map[prev_time] <= 0 or btc_map[prev_time] <= 0:
+                continue
+
+            coin_returns.append(
+                coin_map[curr_time] / coin_map[prev_time] - 1
+            )
+            btc_returns.append(
+                btc_map[curr_time] / btc_map[prev_time] - 1
+            )
+
+        if len(coin_returns) < 15:
+            return None
+
+        coin_mean = sum(coin_returns) / len(coin_returns)
+        btc_mean = sum(btc_returns) / len(btc_returns)
+
+        numerator = sum(
+            (x - coin_mean) * (y - btc_mean)
+            for x, y in zip(coin_returns, btc_returns)
+        )
+
+        coin_var = sum(
+            (x - coin_mean) ** 2 for x in coin_returns
+        )
+        btc_var = sum(
+            (y - btc_mean) ** 2 for y in btc_returns
+        )
+
+        denominator = (coin_var * btc_var) ** 0.5
+
+        if denominator == 0:
+            return None
+
+        return numerator / denominator
+
+    except Exception:
+        return None
+
 
 async def initialize_wick_state(session):
     state = load_wick_state()
@@ -980,8 +1041,13 @@ async def initialize_wick_state(session):
 
     for symbol in symbols:
         try:
-            candles = await get_closed_1h_candles(session, symbol, limit=40)
-            candles = [c for c in candles if c["time"] >= cutoff]
+            candles = await get_closed_1h_candles(
+                session, symbol, limit=40
+            )
+            candles = [
+                c for c in candles
+                if c["time"] >= cutoff
+            ]
 
             if not candles:
                 continue
@@ -993,13 +1059,11 @@ async def initialize_wick_state(session):
 
             pending = symbol_state.setdefault("pending", [])
 
-            # Зберігаємо тільки актуальні рівні за останні 24 години.
             pending = [
                 p for p in pending
                 if p.get("time", 0) >= cutoff
             ]
 
-            # Якщо рівень уже є, не перезаписуємо його історичними даними.
             for side in ("lower", "upper"):
                 if any(p["side"] == side for p in pending):
                     continue
@@ -1007,13 +1071,17 @@ async def initialize_wick_state(session):
                 candidates = []
 
                 for candle in candles:
-                    body = abs(candle["close"] - candle["open"])
+                    body = abs(
+                        candle["close"] - candle["open"]
+                    )
 
                     lower_wick = (
-                        min(candle["open"], candle["close"]) - candle["low"]
+                        min(candle["open"], candle["close"])
+                        - candle["low"]
                     )
                     upper_wick = (
-                        candle["high"] - max(candle["open"], candle["close"])
+                        candle["high"]
+                        - max(candle["open"], candle["close"])
                     )
 
                     if side == "lower" and lower_wick > body:
@@ -1032,9 +1100,13 @@ async def initialize_wick_state(session):
 
                 if candidates:
                     if side == "lower":
-                        pending.append(min(candidates, key=lambda x: x["level"]))
+                        pending.append(
+                            min(candidates, key=lambda x: x["level"])
+                        )
                     else:
-                        pending.append(max(candidates, key=lambda x: x["level"]))
+                        pending.append(
+                            max(candidates, key=lambda x: x["level"])
+                        )
 
             symbol_state["pending"] = pending
             symbol_state["last_processed"] = max(
@@ -1048,23 +1120,54 @@ async def initialize_wick_state(session):
             )
 
     save_wick_state(state)
-    
+
+
 async def scan_wick_sweeps(session):
     state = load_wick_state()
     symbols = await get_usdt_symbols(session)
 
-    cutoff = int(time.time() * 1000) - WICK_HISTORY_HOURS * INTERVAL_MS
+    cutoff = (
+        int(time.time() * 1000)
+        - WICK_HISTORY_HOURS * INTERVAL_MS
+    )
+
+    # Завантажуємо свічки BTC один раз за цикл сканування.
+    try:
+        btc_candles = await get_closed_1h_candles(
+            session, "BTC-USDT", limit=40
+        )
+    except Exception as e:
+        logger.exception("[WICK BTC DATA ERROR]: %s", e)
+        btc_candles = []
 
     for symbol in symbols:
         try:
-            candles = await get_closed_1h_candles(session, symbol, limit=40)
+            candles = await get_closed_1h_candles(
+                session, symbol, limit=40
+            )
 
             if len(candles) < 15:
                 continue
 
-            candles = [c for c in candles if c["time"] >= cutoff]
+            candles = [
+                c for c in candles
+                if c["time"] >= cutoff
+            ]
+
             if not candles:
                 continue
+
+            # Кореляція використовується тільки для фільтрації повідомлень.
+            correlation = calculate_wick_btc_correlation(
+                candles, btc_candles
+            )
+
+            if correlation is None:
+                btc_correlation = "н/д"
+                send_notification = True
+            else:
+                btc_correlation = f"{correlation:+.2f}"
+                send_notification = -0.50 <= correlation <= 0.50
 
             symbol_state = state.setdefault(
                 symbol,
@@ -1084,7 +1187,10 @@ async def scan_wick_sweeps(session):
 
             for candle in new_candles:
                 atr = calculate_atr(
-                    [c for c in candles if c["time"] <= candle["time"]],
+                    [
+                        c for c in candles
+                        if c["time"] <= candle["time"]
+                    ],
                     14
                 )
 
@@ -1098,13 +1204,19 @@ async def scan_wick_sweeps(session):
 
                     if side == "lower":
                         # Свіп нижньої тіні.
-                        if candle["low"] < price and candle["close"] > price:
-                            await send_telegram(
-                                session,
-                                f"❗⬆️ Ретест нижньої тіні\n"
-                                f"{symbol}\n"
-                                f"Рівень: {price}"
-                            )
+                        if (
+                            candle["low"] < price
+                            and candle["close"] > price
+                        ):
+                            if send_notification:
+                                await send_telegram(
+                                    session,
+                                    f"❗⬆️ Ретест нижньої тіні\n"
+                                    f"{symbol}\n"
+                                    f"Рівень: {price}\n"
+                                    f"Кореляція з BTC: {btc_correlation}"
+                                )
+
                             pending.remove(level)
                             continue
 
@@ -1115,24 +1227,33 @@ async def scan_wick_sweeps(session):
                             and candle["low"] - price <= atr * 0.2
                             and candle["close"] > candle["open"]
                         ):
-                            await send_telegram(
-                                session,
-                                f"❗⬆️ Ретест нижньої тіні без свіпу\n"
-                                f"{symbol}\n"
-                                f"Рівень: {price}"
-                            )
+                            if send_notification:
+                                await send_telegram(
+                                    session,
+                                    f"❗⬆️ Ретест нижньої тіні без свіпу\n"
+                                    f"{symbol}\n"
+                                    f"Рівень: {price}\n"
+                                    f"Кореляція з BTC: {btc_correlation}"
+                                )
+
                             pending.remove(level)
                             continue
 
                     elif side == "upper":
                         # Свіп верхньої тіні.
-                        if candle["high"] > price and candle["close"] < price:
-                            await send_telegram(
-                                session,
-                                f"❗⬇️ Ретест верхньої тіні\n"
-                                f"{symbol}\n"
-                                f"Рівень: {price}"
-                            )
+                        if (
+                            candle["high"] > price
+                            and candle["close"] < price
+                        ):
+                            if send_notification:
+                                await send_telegram(
+                                    session,
+                                    f"❗⬇️ Ретест верхньої тіні\n"
+                                    f"{symbol}\n"
+                                    f"Рівень: {price}\n"
+                                    f"Кореляція з BTC: {btc_correlation}"
+                                )
+
                             pending.remove(level)
                             continue
 
@@ -1143,33 +1264,46 @@ async def scan_wick_sweeps(session):
                             and price - candle["high"] <= atr * 0.2
                             and candle["close"] < candle["open"]
                         ):
-                            await send_telegram(
-                                session,
-                                f"❗⬇️ Ретест верхньої тіні без свіпу\n"
-                                f"{symbol}\n"
-                                f"Рівень: {price}"
-                            )
+                            if send_notification:
+                                await send_telegram(
+                                    session,
+                                    f"❗⬇️ Ретест верхньої тіні без свіпу\n"
+                                    f"{symbol}\n"
+                                    f"Рівень: {price}\n"
+                                    f"Кореляція з BTC: {btc_correlation}"
+                                )
+
                             pending.remove(level)
                             continue
 
                 # Після перевірки старих рівнів шукаємо нові тіні.
-                body = abs(candle["close"] - candle["open"])
+                body = abs(
+                    candle["close"] - candle["open"]
+                )
 
                 lower_wick = (
-                    min(candle["open"], candle["close"]) - candle["low"]
+                    min(candle["open"], candle["close"])
+                    - candle["low"]
                 )
                 upper_wick = (
-                    candle["high"] - max(candle["open"], candle["close"])
+                    candle["high"]
+                    - max(candle["open"], candle["close"])
                 )
 
                 # Нижня тінь: зберігаємо тільки новий нижчий мінімум.
                 if lower_wick > body:
                     existing = next(
-                        (p for p in pending if p["side"] == "lower"),
+                        (
+                            p for p in pending
+                            if p["side"] == "lower"
+                        ),
                         None
                     )
 
-                    if existing is None or candle["low"] < existing["level"]:
+                    if (
+                        existing is None
+                        or candle["low"] < existing["level"]
+                    ):
                         if existing is not None:
                             pending.remove(existing)
 
@@ -1179,21 +1313,29 @@ async def scan_wick_sweeps(session):
                             "time": candle["time"],
                         })
 
-                        await send_telegram(
-                            session,
-                            f"⬆️ Свіп — тінь знизу\n"
-                            f"{symbol}\n"
-                            f"Рівень: {candle['low']}"
-                        )
+                        if send_notification:
+                            await send_telegram(
+                                session,
+                                f"⬆️ Свіп — тінь знизу\n"
+                                f"{symbol}\n"
+                                f"Рівень: {candle['low']}\n"
+                                f"Кореляція з BTC: {btc_correlation}"
+                            )
 
                 # Верхня тінь: зберігаємо тільки новий вищий максимум.
                 if upper_wick > body:
                     existing = next(
-                        (p for p in pending if p["side"] == "upper"),
+                        (
+                            p for p in pending
+                            if p["side"] == "upper"
+                        ),
                         None
                     )
 
-                    if existing is None or candle["high"] > existing["level"]:
+                    if (
+                        existing is None
+                        or candle["high"] > existing["level"]
+                    ):
                         if existing is not None:
                             pending.remove(existing)
 
@@ -1203,12 +1345,14 @@ async def scan_wick_sweeps(session):
                             "time": candle["time"],
                         })
 
-                        await send_telegram(
-                            session,
-                            f"⬇️ Свіп — тінь зверху\n"
-                            f"{symbol}\n"
-                            f"Рівень: {candle['high']}"
-                        )
+                        if send_notification:
+                            await send_telegram(
+                                session,
+                                f"⬇️ Свіп — тінь зверху\n"
+                                f"{symbol}\n"
+                                f"Рівень: {candle['high']}\n"
+                                f"Кореляція з BTC: {btc_correlation}"
+                            )
 
                 symbol_state["last_processed"] = candle["time"]
 
