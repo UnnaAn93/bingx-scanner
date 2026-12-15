@@ -971,6 +971,7 @@ def save_wick_state(state):
 
     os.replace(temp_file, WICK_STATE_FILE)
 
+
 def get_wick_signals(candle):
     body = abs(candle["close"] - candle["open"])
 
@@ -982,61 +983,47 @@ def get_wick_signals(candle):
         candle["high"] - max(candle["open"], candle["close"])
     )
 
-    lower_valid = lower_wick > body
-    upper_valid = upper_wick > body
-
     signals = []
 
-    # Обидві тіні довші за тіло.
-    if lower_valid and upper_valid:
-        longer_wick = max(lower_wick, upper_wick)
+    # Сума обох тіней повинна бути більшою за тіло.
+    if lower_wick + upper_wick <= body:
+        return signals
 
-        # Тіні вважаються рівними, якщо різниця не більша 5%.
-        if (
-            longer_wick > 0
-            and abs(lower_wick - upper_wick) <= longer_wick * 0.05
-        ):
-            return [
-                {
-                    "side": "lower",
-                    "level": candle["low"],
-                    "time": candle["time"],
-                    "equal_wicks": True,
-                },
-                {
-                    "side": "upper",
-                    "level": candle["high"],
-                    "time": candle["time"],
-                    "equal_wicks": True,
-                },
-            ]
+    longer_wick = max(lower_wick, upper_wick)
 
-        # Якщо тіні не рівні — залишаємо тільки довшу.
-        if lower_wick > upper_wick:
-            signals.append({
-                "side": "lower",
-                "level": candle["low"],
-                "time": candle["time"],
-            })
-        else:
-            signals.append({
-                "side": "upper",
-                "level": candle["high"],
-                "time": candle["time"],
-            })
+    if longer_wick <= 0:
+        return signals
+
+    # Якщо тіні відрізняються не більше ніж на 5%,
+    # свічка підходить для обох рівнів.
+    if (
+        abs(lower_wick - upper_wick)
+        <= longer_wick * 0.05
+    ):
+        signals.append({
+            "side": "lower",
+            "level": candle["low"],
+            "time": candle["time"],
+            "equal_wicks": True,
+        })
+
+        signals.append({
+            "side": "upper",
+            "level": candle["high"],
+            "time": candle["time"],
+            "equal_wicks": True,
+        })
 
         return signals
 
-    # Тільки нижня тінь довша за тіло.
-    if lower_valid:
+    # Рівень визначається за довшою тінню.
+    if lower_wick > upper_wick:
         signals.append({
             "side": "lower",
             "level": candle["low"],
             "time": candle["time"],
         })
-
-    # Тільки верхня тінь довша за тіло.
-    elif upper_valid:
+    else:
         signals.append({
             "side": "upper",
             "level": candle["high"],
