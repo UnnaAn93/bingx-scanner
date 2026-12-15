@@ -202,20 +202,31 @@ def parse_candle(raw):
     """Підтримка об'єктного та масивного формату klines."""
     try:
         if isinstance(raw, dict):
-            timestamp = (raw.get("time") or raw.get("timestamp")
-                         or raw.get("openTime") or raw.get("t"))
+            timestamp = (
+                raw.get("time")
+                or raw.get("timestamp")
+                or raw.get("openTime")
+                or raw.get("t")
+            )
             op = raw.get("open", raw.get("o"))
             high = raw.get("high", raw.get("h"))
             low = raw.get("low", raw.get("l"))
             close = raw.get("close", raw.get("c"))
-            volume = (raw.get("volume") or raw.get("vol")
-                      or raw.get("Volume") or raw.get("v"))
+            volume = (
+                raw.get("volume")
+                or raw.get("vol")
+                or raw.get("Volume")
+                or raw.get("v")
+            )
+
         elif isinstance(raw, (list, tuple)) and len(raw) >= 6:
             timestamp, op, close, high, low, volume = raw[:6]
+
         else:
             return None
 
         timestamp = int(float(timestamp))
+
         if timestamp < 10_000_000_000:
             timestamp *= 1000
 
@@ -227,12 +238,26 @@ def parse_candle(raw):
             "close": float(close),
             "volume": float(volume),
         }
-        if not all(math.isfinite(candle[k]) for k in
-                   ("open", "high", "low", "close", "volume")):
+
+        if not all(
+            math.isfinite(candle[k])
+            for k in ("open", "high", "low", "close", "volume")
+        ):
             return None
+
         if candle["volume"] < 0:
             return None
+
+        # Перевірка коректності OHLC.
+        if (
+            candle["high"] < max(candle["open"], candle["close"])
+            or candle["low"] > min(candle["open"], candle["close"])
+            or candle["high"] < candle["low"]
+        ):
+            return None
+
         return candle
+
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -946,23 +971,72 @@ def save_wick_state(state):
 
     os.replace(temp_file, WICK_STATE_FILE)
 
-
 def get_wick_signals(candle):
     body = abs(candle["close"] - candle["open"])
 
-    lower_wick = min(candle["open"], candle["close"]) - candle["low"]
-    upper_wick = candle["high"] - max(candle["open"], candle["close"])
+    lower_wick = (
+        min(candle["open"], candle["close"]) - candle["low"]
+    )
+
+    upper_wick = (
+        candle["high"] - max(candle["open"], candle["close"])
+    )
+
+    lower_valid = lower_wick > body
+    upper_valid = upper_wick > body
 
     signals = []
 
-    if lower_wick > body:
+    # Обидві тіні довші за тіло.
+    if lower_valid and upper_valid:
+        longer_wick = max(lower_wick, upper_wick)
+
+        # Тіні вважаються рівними, якщо різниця не більша 5%.
+        if (
+            longer_wick > 0
+            and abs(lower_wick - upper_wick) <= longer_wick * 0.05
+        ):
+            return [
+                {
+                    "side": "lower",
+                    "level": candle["low"],
+                    "time": candle["time"],
+                    "equal_wicks": True,
+                },
+                {
+                    "side": "upper",
+                    "level": candle["high"],
+                    "time": candle["time"],
+                    "equal_wicks": True,
+                },
+            ]
+
+        # Якщо тіні не рівні — залишаємо тільки довшу.
+        if lower_wick > upper_wick:
+            signals.append({
+                "side": "lower",
+                "level": candle["low"],
+                "time": candle["time"],
+            })
+        else:
+            signals.append({
+                "side": "upper",
+                "level": candle["high"],
+                "time": candle["time"],
+            })
+
+        return signals
+
+    # Тільки нижня тінь довша за тіло.
+    if lower_valid:
         signals.append({
             "side": "lower",
             "level": candle["low"],
             "time": candle["time"],
         })
 
-    if upper_wick > body:
+    # Тільки верхня тінь довша за тіло.
+    elif upper_valid:
         signals.append({
             "side": "upper",
             "level": candle["high"],
@@ -1037,13 +1111,17 @@ async def initialize_wick_state(session):
     state = load_wick_state()
     symbols = await get_usdt_symbols(session)
 
-    cutoff = int(time.time() * 1000) - WICK_HISTORY_HOURS * INTERVAL_MS
+    cutoff = (
+        int(time.time() * 1000)
+        - WICK_HISTORY_HOURS * INTERVAL_MS
+    )
 
     for symbol in symbols:
         try:
             candles = await get_closed_1h_candles(
                 session, symbol, limit=60
             )
+
             candles = [
                 c for c in candles
                 if c["time"] >= cutoff
@@ -1064,51 +1142,51 @@ async def initialize_wick_state(session):
                 if p.get("time", 0) >= cutoff
             ]
 
+            # Відновлюємо кожен бік окремо.
             for side in ("lower", "upper"):
-                if any(p["side"] == side for p in pending):
+
+                # Якщо рівень цього боку вже збережений,
+                # не замінюємо його історичними кандидатами.
+                if any(
+                    p["side"] == side
+                    for p in pending
+                ):
                     continue
 
                 candidates = []
 
                 for candle in candles:
-                    body = abs(
-                        candle["close"] - candle["open"]
-                    )
+                    signals = get_wick_signals(candle)
 
-                    lower_wick = (
-                        min(candle["open"], candle["close"])
-                        - candle["low"]
-                    )
-                    upper_wick = (
-                        candle["high"]
-                        - max(candle["open"], candle["close"])
-                    )
-
-                    if side == "lower" and lower_wick > body:
-                        candidates.append({
-                            "side": "lower",
-                            "level": candle["low"],
-                            "time": candle["time"],
-                        })
-
-                    elif side == "upper" and upper_wick > body:
-                        candidates.append({
-                            "side": "upper",
-                            "level": candle["high"],
-                            "time": candle["time"],
-                        })
+                    for signal in signals:
+                        if signal["side"] == side:
+                            candidates.append({
+                                "side": signal["side"],
+                                "level": signal["level"],
+                                "time": signal["time"],
+                            })
 
                 if candidates:
                     if side == "lower":
+                        # Найнижчий рівень нижньої тіні за 48 годин.
                         pending.append(
-                            min(candidates, key=lambda x: x["level"])
+                            min(
+                                candidates,
+                                key=lambda x: x["level"]
+                            )
                         )
+
                     else:
+                        # Найвищий рівень верхньої тіні за 48 годин.
                         pending.append(
-                            max(candidates, key=lambda x: x["level"])
+                            max(
+                                candidates,
+                                key=lambda x: x["level"]
+                            )
                         )
 
             symbol_state["pending"] = pending
+
             symbol_state["last_processed"] = max(
                 symbol_state.get("last_processed", 0),
                 candles[-1]["time"]
@@ -1120,7 +1198,7 @@ async def initialize_wick_state(session):
             )
 
     save_wick_state(state)
-
+    
 async def scan_wick_sweeps(session):
     state = load_wick_state()
     symbols = await get_usdt_symbols(session)
@@ -1207,13 +1285,10 @@ async def scan_wick_sweeps(session):
                     price = level["level"]
                     side = level["side"]
 
-                    # ----------------------------------------------
                     # НИЖНЯ ТІНЬ
-                    # ----------------------------------------------
                     if side == "lower":
 
-                        # Свіп нижньої тіні:
-                        # ціна проколола рівень і закрилася вище нього.
+                        # Свіп нижньої тіні.
                         if (
                             candle["low"] < price
                             and candle["close"] > price
@@ -1231,9 +1306,7 @@ async def scan_wick_sweeps(session):
                             level_triggered = True
                             continue
 
-                        # Ретест нижньої тіні без свіпу:
-                        # ціна не пробила рівень, підійшла до нього
-                        # на відстань до 0.2 ATR і закрилася зростанням.
+                        # Ретест нижньої тіні без свіпу.
                         if (
                             atr is not None
                             and candle["low"] >= price
@@ -1253,13 +1326,10 @@ async def scan_wick_sweeps(session):
                             level_triggered = True
                             continue
 
-                    # ----------------------------------------------
                     # ВЕРХНЯ ТІНЬ
-                    # ----------------------------------------------
                     elif side == "upper":
 
-                        # Свіп верхньої тіні:
-                        # ціна проколола рівень і закрилася нижче нього.
+                        # Свіп верхньої тіні.
                         if (
                             candle["high"] > price
                             and candle["close"] < price
@@ -1277,9 +1347,7 @@ async def scan_wick_sweeps(session):
                             level_triggered = True
                             continue
 
-                        # Ретест верхньої тіні без свіпу:
-                        # ціна не пробила рівень, підійшла до нього
-                        # на відстань до 0.2 ATR і закрилася зниженням.
+                        # Ретест верхньої тіні без свіпу.
                         if (
                             atr is not None
                             and candle["high"] <= price
@@ -1306,31 +1374,28 @@ async def scan_wick_sweeps(session):
                     continue
 
                 # ==================================================
-                # 2. ВИЗНАЧЕННЯ ТІНІ ПОТОЧНОЇ СВІЧКИ
+                # 2. ВИЗНАЧЕННЯ НОВИХ ТІНЕЙ ПОТОЧНОЇ СВІЧКИ
                 # ==================================================
 
-                body = abs(
-                    candle["close"] - candle["open"]
-                )
-
-                lower_wick = (
-                    min(candle["open"], candle["close"])
-                    - candle["low"]
-                )
-
-                upper_wick = (
-                    candle["high"]
-                    - max(candle["open"], candle["close"])
-                )
+                signals = get_wick_signals(candle)
 
                 # ==================================================
-                # 3. НОВА НИЖНЯ ТІНЬ
+                # 3. РІВНІ ТІНЕЙ
                 # ==================================================
 
-                # Нижня тінь повинна бути довшою за тіло свічки.
-                if lower_wick > body:
+                if signals and signals[0].get("equal_wicks"):
 
-                    existing = next(
+                    lower_signal = next(
+                        s for s in signals
+                        if s["side"] == "lower"
+                    )
+
+                    upper_signal = next(
+                        s for s in signals
+                        if s["side"] == "upper"
+                    )
+
+                    lower_existing = next(
                         (
                             p for p in pending
                             if p["side"] == "lower"
@@ -1338,39 +1403,7 @@ async def scan_wick_sweeps(session):
                         None
                     )
 
-                    # Зберігаємо тільки новий нижчий мінімум.
-                    if (
-                        existing is None
-                        or candle["low"] < existing["level"]
-                    ):
-                        if existing is not None:
-                            pending.remove(existing)
-
-                        pending.append({
-                            "side": "lower",
-                            "level": candle["low"],
-                            "time": candle["time"],
-                        })
-
-                        # Повідомлення про закриття свічки
-                        # з нижньою тінню.
-                        if send_notification:
-                            await send_telegram(
-                                session,
-                                f"⬆️ Закриття свічки з нижньою тінню\n"
-                                f"{symbol}\n"
-                                f"Рівень: {candle['low']}\n"
-                                f"Кореляція з BTC: {btc_correlation}"
-                            )
-
-                # ==================================================
-                # 4. НОВА ВЕРХНЯ ТІНЬ
-                # ==================================================
-
-                # Верхня тінь повинна бути довшою за тіло свічки.
-                if upper_wick > body:
-
-                    existing = next(
+                    upper_existing = next(
                         (
                             p for p in pending
                             if p["side"] == "upper"
@@ -1378,30 +1411,104 @@ async def scan_wick_sweeps(session):
                         None
                     )
 
-                    # Зберігаємо тільки новий вищий максимум.
-                    if (
-                        existing is None
-                        or candle["high"] > existing["level"]
-                    ):
-                        if existing is not None:
-                            pending.remove(existing)
+                    lower_updated = (
+                        lower_existing is None
+                        or lower_signal["level"] < lower_existing["level"]
+                    )
+
+                    upper_updated = (
+                        upper_existing is None
+                        or upper_signal["level"] > upper_existing["level"]
+                    )
+
+                    if lower_updated:
+                        if lower_existing is not None:
+                            pending.remove(lower_existing)
+
+                        pending.append({
+                            "side": "lower",
+                            "level": lower_signal["level"],
+                            "time": lower_signal["time"],
+                        })
+
+                    if upper_updated:
+                        if upper_existing is not None:
+                            pending.remove(upper_existing)
 
                         pending.append({
                             "side": "upper",
-                            "level": candle["high"],
-                            "time": candle["time"],
+                            "level": upper_signal["level"],
+                            "time": upper_signal["time"],
                         })
 
-                        # Повідомлення про закриття свічки
-                        # з верхньою тінню.
-                        if send_notification:
-                            await send_telegram(
-                                session,
-                                f"⬇️ Закриття свічки з верхньою тінню\n"
-                                f"{symbol}\n"
-                                f"Рівень: {candle['high']}\n"
-                                f"Кореляція з BTC: {btc_correlation}"
-                            )
+                    if (
+                        send_notification
+                        and (lower_updated or upper_updated)
+                    ):
+                        await send_telegram(
+                            session,
+                            f"🟰 Закриття свічки: тіні рівні\n"
+                            f"{symbol}\n"
+                            f"Нижній рівень: {candle['low']}\n"
+                            f"Верхній рівень: {candle['high']}\n"
+                            f"Кореляція з BTC: {btc_correlation}"
+                        )
+
+                else:
+                    for signal in signals:
+                        side = signal["side"]
+
+                        existing = next(
+                            (
+                                p for p in pending
+                                if p["side"] == side
+                            ),
+                            None
+                        )
+
+                        # НОВА НИЖНЯ ТІНЬ
+                        if side == "lower":
+
+                            # Зберігаємо тільки новий нижчий мінімум.
+                            if (
+                                existing is None
+                                or signal["level"] < existing["level"]
+                            ):
+                                if existing is not None:
+                                    pending.remove(existing)
+
+                                pending.append(signal)
+
+                                if send_notification:
+                                    await send_telegram(
+                                        session,
+                                        f"⬆️ Закриття свічки з нижньою тінню\n"
+                                        f"{symbol}\n"
+                                        f"Рівень: {signal['level']}\n"
+                                        f"Кореляція з BTC: {btc_correlation}"
+                                    )
+
+                        # НОВА ВЕРХНЯ ТІНЬ
+                        elif side == "upper":
+
+                            # Зберігаємо тільки новий вищий максимум.
+                            if (
+                                existing is None
+                                or signal["level"] > existing["level"]
+                            ):
+                                if existing is not None:
+                                    pending.remove(existing)
+
+                                pending.append(signal)
+
+                                if send_notification:
+                                    await send_telegram(
+                                        session,
+                                        f"⬇️ Закриття свічки з верхньою тінню\n"
+                                        f"{symbol}\n"
+                                        f"Рівень: {signal['level']}\n"
+                                        f"Кореляція з BTC: {btc_correlation}"
+                                    )
 
                 # Оновлюємо час останньої обробленої свічки.
                 symbol_state["last_processed"] = candle["time"]
